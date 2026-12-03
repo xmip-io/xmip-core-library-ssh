@@ -18,7 +18,6 @@ use codec::CodecError;
 use codec::cursor::Cursor;
 use ed25519_dalek::Signer as _;
 use net::NetError;
-use p256::ecdsa::signature::Verifier as _;
 use rsa::sha2::Sha256;
 use rsa::signature::Verifier as _;
 
@@ -38,7 +37,7 @@ pub const RSA_SHA256: &str = "rsa-sha2-256";
 enum Material {
     Ed25519(ed25519_dalek::VerifyingKey),
     P256(p256::ecdsa::VerifyingKey),
-    Rsa(rsa::RsaPublicKey),
+    Rsa(rsa::PublicKey),
 }
 
 /// A public key: its blob as it travels, and the key the blob holds.
@@ -227,12 +226,18 @@ fn rsa_key(reader: &mut Cursor<'_>) -> Result<Material, NetError> {
         reader.mpint().map_err(malformed(KEY_BLOB))?,
         reader.mpint().map_err(malformed(KEY_BLOB))?,
     );
-    rsa::RsaPublicKey::new(
-        rsa::BigUint::from_bytes_be(modulus),
-        rsa::BigUint::from_bytes_be(exponent),
+    let unusable = || NetError::new("the RSA modulus and exponent are not a usable key");
+    if exponent.is_empty() || modulus.is_empty() {
+        return Err(unusable());
+    }
+    // Each integer as wide as its own bytes, which `mpint` hands over
+    // without their leading zeros: how rsa reads a DER key's.
+    rsa::PublicKey::new(
+        rsa::BoxedUint::from_be_slice_vartime(modulus),
+        rsa::BoxedUint::from_be_slice_vartime(exponent),
     )
     .map(Material::Rsa)
-    .map_err(|_| NetError::new("the RSA modulus and exponent are not a usable key"))
+    .map_err(|_| unusable())
 }
 
 #[cfg(test)]
@@ -304,11 +309,11 @@ mod tests {
     fn an_rsa_key_verifies_rsa_sha2_256_and_refuses_sha_1_by_name() {
         use rsa::signature::{SignatureEncoding, Signer as _};
         use rsa::traits::PublicKeyParts;
-        let private = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).expect("a key");
+        let private = rsa::PrivateKey::new(&mut rand::rngs::SysRng, 2048).expect("a key");
         let mut blob = Vec::new();
         blob.string(RSA.as_bytes());
-        blob.mpint(&private.e().to_bytes_be());
-        blob.mpint(&private.n().to_bytes_be());
+        blob.mpint(&private.e_bytes());
+        blob.mpint(&private.n_bytes());
         let key = PublicKey::parse(&blob).expect("key");
         let signer = rsa::pkcs1v15::SigningKey::<Sha256>::new(private);
         let raw = signer.sign(b"session").to_vec();

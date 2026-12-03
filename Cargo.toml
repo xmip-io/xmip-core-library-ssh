@@ -25,16 +25,16 @@ net = { workspace = true }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 ed25519-dalek = "3"
 p256 = { version = "0.14", features = ["ecdsa"] }
-# RSA's own SHA-256 (`rsa::sha2`): rsa 0.9, the newest release, is built
-# on the digest generation before sha2 0.11's.
-rsa = { version = "0.9", features = ["sha2"] }
+# RSA's PKCS #1 v1.5 signature, its `pkcs1v15` feature, over its own
+# SHA-256 (`rsa::sha2`), the digest type its verifying key is made for.
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 aes = "0.9"
 ctr = "0.10"
 
 [dev-dependencies]
-# The tests generate an RSA key. rand 0.8, not the newest: rsa 0.9, the
-# newest release, draws from rand_core 0.6, the generation rand 0.8 is on.
-rand = "0.8"
+# The tests generate an RSA key: rsa draws from rand_core 0.10, the
+# generation rand 0.10 is on.
+rand = "0.10"
 
 [lints]
 workspace = true

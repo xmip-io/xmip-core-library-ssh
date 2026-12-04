@@ -3,7 +3,7 @@ name = "xmip-core-library-ssh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-library-ssh"
+repository = "https://github.com/xmip-io/xmip-core-library-ssh"
 description = "SSH for Xmip: the wire types, the transport layer, user authentication, a session channel, and keys, signatures and fingerprints."
 publish.workspace = true
 

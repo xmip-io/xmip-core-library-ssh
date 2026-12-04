@@ -30,6 +30,15 @@ p256 = { version = "0.14", features = ["ecdsa"] }
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 aes = "0.9"
 ctr = "0.10"
+# A key drawn for a test, an RSA one among them (`PrivateKey::drawn`): rsa
+# draws from rand_core 0.10, the generation rand 0.10 is on. Under
+# `test-support` alone, never in a production build (ADR-0044).
+rand = { version = "0.10", optional = true }
+
+[features]
+# What the tests of a crate that reads or presents a `key` secret draw and
+# write one with (`private_key::PrivateKey::drawn`, `written`).
+test-support = ["dep:rand"]
 
 [dev-dependencies]
 # The tests generate an RSA key: rsa draws from rand_core 0.10, the

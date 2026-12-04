@@ -17,15 +17,19 @@
 //!   channel.rs      RFC 4254: one session channel and a subsystem over it
 //! keys
 //!   key.rs          PublicKey: ssh-ed25519, ecdsa-sha2-nistp256, ssh-rsa, and
-//!                   their signatures checked, Ed25519 strictly
+//!                   their signatures checked, Ed25519 strictly, and made
+//!   private_key.rs  PrivateKey: OpenSSH's own form of the three, read, and
+//!                   what each offers and signs as a user
 //!   fingerprint.rs  Fingerprint: SHA256:<base64>, as OpenSSH prints it
 //! ```
 //!
 //! One algorithm is offered on each axis of the key exchange, so a peer
 //! that speaks nothing else cannot connect. The SFTP transport runs its
-//! file protocol over [`channel::Channel`]; the ssh-key gate checks
-//! [`key::PublicKey`] signatures over [`userauth::SignedData`]; the ssh-key
-//! identifier reads a [`Fingerprint`].
+//! file protocol over [`channel::Channel`], and signs in as a user by a
+//! [`userauth::Signer`] it is handed; the ssh-key gate checks
+//! [`key::PublicKey`] signatures over [`userauth::SignedData`], and its
+//! presenter signs that signed data by a [`private_key::PrivateKey`]; the
+//! ssh-key identifier reads a [`Fingerprint`].
 //!
 //! Until 2026-09-24 the wire types were written twice, by the SFTP
 //! transport and the ssh-key gate. Until 2026-09-28 the transport layer sat

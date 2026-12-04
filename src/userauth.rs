@@ -11,15 +11,20 @@
 //! is handed admits it (`net::login`): the user and the password offered,
 //! or the user and the key whose signature verified; until 2026-11-01 any
 //! password was, and any key whose signature verified.
+//!
+//! As a client this end never holds the key: it is handed a [`Signer`],
+//! which offers its algorithm and public key and signs the signed data this
+//! end lays out — the ssh-key presenter, which reads the key from its
+//! secret (ADR-0019 clause 3 and ADR-0068, amendments 2026-12-04). Until
+//! 2026-12-04 the client was handed an Ed25519 key and signed with it here.
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use ed25519_dalek::SigningKey;
 use net::NetError;
 use net::login::{Offer, Offered, OfferedKey};
 
 use crate::kex::{SERVICE_ACCEPT, SERVICE_REQUEST};
-use crate::key::{self, ED25519, PublicKey};
+use crate::key::PublicKey;
 use crate::packet::Conn;
 use crate::{Fingerprint, Result, SshRead, SshWrite};
 
@@ -33,8 +38,33 @@ const USERAUTH_SUCCESS: u8 = 52;
 /// The service a user authenticates for.
 const CONNECTION: &str = "ssh-connection";
 const USERAUTH: &str = "ssh-userauth";
-const PUBLICKEY: &str = "publickey";
+/// The method that authenticates by a public key (RFC 4252 section 7): the
+/// name the ssh-key presenter's form, and a technology presenting through
+/// it, say it by.
+pub const PUBLICKEY: &str = "publickey";
 const PASSWORD: &str = "password";
+
+/// What signs as a user in a public key authentication, holding the key
+/// where this end never sees it (RFC 4252 section 7).
+pub trait Signer {
+    /// The signature algorithm and the public key blob it signs with, two
+    /// strings as the request lays them out.
+    ///
+    /// # Errors
+    ///
+    /// Where it has no key to offer: its secret refused, in words that
+    /// never say it.
+    fn offer(&mut self) -> Result<Vec<u8>>;
+
+    /// The signature blob over `signed`, the signed data of section 7 for
+    /// the algorithm and key it offered.
+    ///
+    /// # Errors
+    ///
+    /// Where it signs no such thing: `signed` is not that signed data, or
+    /// names another key, algorithm or user.
+    fn sign(&mut self, signed: &[u8]) -> Result<Vec<u8>>;
+}
 
 /// The requests a client is answered before it is let go: `OpenSSH`'s
 /// own `MaxAuthTries`, so a password cannot be guessed at on one
@@ -166,14 +196,33 @@ pub fn password(conn: &mut Conn, user: &str, secret: &str) -> Result<()> {
     admitted(conn)
 }
 
-/// Authenticate as `user` with `key`, signing over `session_id`.
+/// Authenticate as `user` by the key `signer` holds, in two steps: it
+/// offers its algorithm and public key, and signs the signed data for them
+/// over `session_id`, which goes in one request with them. The request is
+/// signed at once, never first asked about unsigned (section 7's query).
 ///
 /// # Errors
-/// Where the server turned the key down.
-pub fn public_key(conn: &mut Conn, user: &str, key: &SigningKey, session_id: &[u8]) -> Result<()> {
-    let public = PublicKey::ed25519(&key.verifying_key());
-    let signed = signed_data(session_id, user, ED25519, public.blob());
-    let signature = key::sign_ed25519(key, &signed);
+/// Where the signer offered no algorithm and key or refused to sign, or the
+/// server turned the key down.
+pub fn public_key(
+    conn: &mut Conn,
+    user: &str,
+    session_id: &[u8],
+    signer: &mut dyn Signer,
+) -> Result<()> {
+    let offer = signer.offer()?;
+    let unread = |_| NetError::new("the key offered no algorithm and key blob");
+    let mut offered = Cursor::new(&offer);
+    let (algorithm, blob) = (
+        offered.text().map_err(unread)?,
+        offered.string().map_err(unread)?,
+    );
+    if !offered.is_empty() {
+        return Err(NetError::new(
+            "the key offered more than an algorithm and a key blob",
+        ));
+    }
+    let signature = signer.sign(&signed_data(session_id, user, algorithm, blob))?;
     let mut request = Vec::new();
     request
         .byte(USERAUTH_REQUEST)
@@ -181,8 +230,8 @@ pub fn public_key(conn: &mut Conn, user: &str, key: &SigningKey, session_id: &[u
         .string(CONNECTION.as_bytes())
         .string(PUBLICKEY.as_bytes())
         .boolean(true)
-        .string(ED25519.as_bytes())
-        .string(public.blob())
+        .string(algorithm.as_bytes())
+        .string(blob)
         .string(&signature);
     conn.send(&request)?;
     admitted(conn)
@@ -307,6 +356,7 @@ fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key::{self, ED25519};
     use net::login::{nobody, only, only_key};
 
     #[test]

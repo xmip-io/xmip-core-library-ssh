@@ -1,5 +1,5 @@
-//! A public key as SSH carries it, and the check of one signature made
-//! with it.
+//! A public key as SSH carries it, the check of one signature made with
+//! it, and the signature blob each key type makes.
 //!
 //! A key blob is RFC 4253 section 6.6 for `ssh-rsa` (`e` then `n`), RFC 5656
 //! section 3.1 for `ecdsa-sha2-nistp256` (the curve name then the point) and
@@ -7,19 +7,22 @@
 //! is a blob too: the signature algorithm's name and the signature — raw for
 //! Ed25519, `r` and `s` as integers for ECDSA, and for RSA the PKCS #1 v1.5
 //! signature under `rsa-sha2-256` (RFC 8332). An `ssh-rsa` key is one key
-//! type and three signature algorithms; only the SHA-256 one is verified.
-//! An Ed25519 signature is verified strictly, so a signature with a small
-//! order component or a non-canonical scalar does not pass.
+//! type and three signature algorithms; only the SHA-256 one is verified,
+//! and only the SHA-256 one is made. An Ed25519 signature is verified
+//! strictly, so a signature with a small order component or a
+//! non-canonical scalar does not pass.
 //!
 //! Every end of SSH in the estate reads a key here: the transport's host
-//! key and user authentication, and the ssh-key gate's authorized keys.
+//! key and user authentication, the ssh-key gate's authorized keys, and the
+//! private key a user signs with (`crate::private_key`), whose signatures
+//! are laid out here beside the check that reads them back.
 
 use codec::CodecError;
 use codec::cursor::Cursor;
 use ed25519_dalek::Signer as _;
 use net::NetError;
 use rsa::sha2::Sha256;
-use rsa::signature::Verifier as _;
+use rsa::signature::{SignatureEncoding as _, Verifier as _};
 
 use crate::{Fingerprint, SshRead, SshWrite};
 
@@ -87,6 +90,36 @@ impl PublicKey {
             blob,
             algorithm: ED25519,
             material: Material::Ed25519(*key),
+        }
+    }
+
+    /// The public half of an ECDSA key on nistp256, as its blob says it:
+    /// the curve's name, then the point, uncompressed.
+    #[must_use]
+    pub fn p256(key: p256::ecdsa::VerifyingKey) -> Self {
+        let mut blob = Vec::new();
+        blob.string(ECDSA_P256.as_bytes())
+            .string(NISTP256.as_bytes())
+            .string(key.to_sec1_point(false).as_bytes());
+        Self {
+            blob,
+            algorithm: ECDSA_P256,
+            material: Material::P256(key),
+        }
+    }
+
+    /// The public half of an RSA key, as its blob says it: `e`, then `n`.
+    #[must_use]
+    pub fn rsa(key: rsa::PublicKey) -> Self {
+        use rsa::traits::PublicKeyParts;
+        let mut blob = Vec::new();
+        blob.string(RSA.as_bytes())
+            .mpint(&key.e_bytes())
+            .mpint(&key.n_bytes());
+        Self {
+            blob,
+            algorithm: RSA,
+            material: Material::Rsa(key),
         }
     }
 
@@ -175,11 +208,35 @@ pub fn signature_blob(algorithm: &str, raw: &[u8]) -> Vec<u8> {
     blob
 }
 
-/// The signature blob `key` makes over `data`.
+/// The signature blob the Ed25519 key `key` makes over `data`: the
+/// sixty-four bytes (RFC 8709 section 6).
 #[must_use]
 pub fn sign_ed25519(key: &ed25519_dalek::SigningKey, data: &[u8]) -> Vec<u8> {
     signature_blob(ED25519, &key.sign(data).to_bytes())
 }
+
+/// The signature blob the ECDSA key `key` on nistp256 makes over `data`,
+/// its nonce derived from the key and the data (RFC 6979): `r` and `s` as
+/// integers (RFC 5656 section 3.1.2).
+#[must_use]
+pub fn sign_p256(key: &p256::ecdsa::SigningKey, data: &[u8]) -> Vec<u8> {
+    let signature: p256::ecdsa::Signature = key.sign(data);
+    let (r, s) = signature.split_bytes();
+    let mut pair = Vec::new();
+    pair.mpint(&r).mpint(&s);
+    signature_blob(ECDSA_P256, &pair)
+}
+
+/// The signature blob the RSA key `key` makes over `data` under
+/// `rsa-sha2-256`, PKCS #1 v1.5 over SHA-256, as wide as the modulus
+/// (RFC 8332 section 3).
+#[must_use]
+pub fn sign_rsa_sha256(key: &rsa::pkcs1v15::SigningKey<Sha256>, data: &[u8]) -> Vec<u8> {
+    signature_blob(RSA_SHA256, &key.sign(data).to_vec())
+}
+
+/// The one curve an ECDSA key is read and made on.
+const NISTP256: &str = "nistp256";
 
 /// What a key blob is called in a refusal.
 const KEY_BLOB: &str = "key blob";
@@ -191,7 +248,7 @@ fn malformed(what: &'static str) -> impl Fn(CodecError) -> NetError {
 
 /// Left-pad a big-endian integer to `WIDTH` bytes, as a scalar of that width
 /// is read; `None` where it is wider.
-fn padded<const WIDTH: usize>(integer: &[u8]) -> Option<[u8; WIDTH]> {
+pub(crate) fn padded<const WIDTH: usize>(integer: &[u8]) -> Option<[u8; WIDTH]> {
     let mut fixed = [0u8; WIDTH];
     let start = WIDTH.checked_sub(integer.len())?;
     fixed[start..].copy_from_slice(integer);
@@ -211,7 +268,7 @@ fn ed25519(reader: &mut Cursor<'_>) -> Result<Material, NetError> {
 
 fn p256_point(reader: &mut Cursor<'_>) -> Result<Material, NetError> {
     let curve = reader.text().map_err(malformed(KEY_BLOB))?;
-    if curve != "nistp256" {
+    if curve != NISTP256 {
         return Err(NetError::new(format!(
             "the ECDSA key's curve is '{curve}' and this node verifies nistp256"
         )));
@@ -280,52 +337,105 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_ecdsa_nistp256_key_verifies_a_signature_of_two_integers() {
-        use p256::ecdsa::signature::Signer as _;
-        let signing = p256::ecdsa::SigningKey::from_slice(&[9; 32]).expect("a scalar");
-        let mut blob = Vec::new();
-        blob.string(ECDSA_P256.as_bytes());
-        blob.string(b"nistp256");
-        blob.string(signing.verifying_key().to_sec1_point(false).as_bytes());
-        let key = PublicKey::parse(&blob).expect("a key");
-        let signature: p256::ecdsa::Signature = signing.sign(b"session");
-        let (r, s) = signature.split_bytes();
-        let mut pair = Vec::new();
-        pair.mpint(&r);
-        pair.mpint(&s);
+    fn hex(digits: &str) -> Vec<u8> {
+        codec::hex::decode(digits).expect("hex")
+    }
 
-        assert!(
-            key.verify(b"session", &signature_blob(ECDSA_P256, &pair))
-                .is_ok()
+    /// RFC 8032 section 7.1, TEST 1: the empty message, its signature the
+    /// sixty-four bytes RFC 8709 section 6 carries.
+    #[test]
+    fn an_ed25519_signature_is_rfc_8032s_and_its_blob_rfc_8709s() {
+        let secret = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        let signing =
+            ed25519_dalek::SigningKey::from_bytes(&secret.try_into().expect("thirty-two"));
+        let public = PublicKey::ed25519(&signing.verifying_key());
+        let mut blob = Vec::new();
+        blob.string(ED25519.as_bytes()).string(&hex(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        ));
+        let expected = signature_blob(
+            ED25519,
+            &hex(concat!(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555f",
+                "b8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+            )),
         );
-        assert!(
-            key.verify(b"another", &signature_blob(ECDSA_P256, &pair))
-                .is_err()
-        );
+
+        assert_eq!(public.blob(), blob);
+        assert_eq!(sign_ed25519(&signing, b""), expected);
+        assert!(public.verify(b"", &expected).is_ok());
+    }
+
+    /// RFC 6979 appendix A.2.5: P-256, SHA-256, the message "sample" — the
+    /// nonce derived, so the signature is the RFC's — laid out as RFC 5656
+    /// section 3.1.2 has it, `r` and `s` as integers.
+    #[test]
+    fn an_ecdsa_nistp256_signature_is_rfc_6979s_and_its_blob_rfc_5656s() {
+        let signing = p256::ecdsa::SigningKey::from_slice(&hex(
+            "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
+        ))
+        .expect("a scalar");
+        let public = PublicKey::p256(p256::ecdsa::VerifyingKey::from(&signing));
+        let mut point = vec![0x04];
+        point.extend(hex(
+            "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6",
+        ));
+        point.extend(hex(
+            "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+        ));
+        let mut blob = Vec::new();
+        blob.string(ECDSA_P256.as_bytes())
+            .string(b"nistp256")
+            .string(&point);
+        let mut pair = Vec::new();
+        pair.mpint(&hex(
+            "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
+        ))
+        .mpint(&hex(
+            "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+        ));
+        let expected = signature_blob(ECDSA_P256, &pair);
+
+        assert_eq!(public.blob(), blob);
+        assert_eq!(sign_p256(&signing, b"sample"), expected);
+        let read = PublicKey::parse(&blob).expect("a key");
+        assert!(read.verify(b"sample", &expected).is_ok());
+        assert!(read.verify(b"another", &expected).is_err());
     }
 
     #[test]
     fn an_rsa_key_verifies_rsa_sha2_256_and_refuses_sha_1_by_name() {
-        use rsa::signature::{SignatureEncoding, Signer as _};
         use rsa::traits::PublicKeyParts;
         let private = rsa::PrivateKey::new(&mut rand::rngs::SysRng, 2048).expect("a key");
         let mut blob = Vec::new();
         blob.string(RSA.as_bytes());
         blob.mpint(&private.e_bytes());
         blob.mpint(&private.n_bytes());
+        let made = PublicKey::rsa(private.to_public_key());
         let key = PublicKey::parse(&blob).expect("key");
         let signer = rsa::pkcs1v15::SigningKey::<Sha256>::new(private);
-        let raw = signer.sign(b"session").to_vec();
-
-        assert!(
-            key.verify(b"session", &signature_blob(RSA_SHA256, &raw))
-                .is_ok()
+        let signature = sign_rsa_sha256(&signer, b"session");
+        let mut reader = Cursor::new(&signature);
+        let (algorithm, raw) = (
+            reader.text().expect("named"),
+            reader.string().expect("the signature"),
         );
+
+        assert_eq!(made.blob(), blob);
+        assert_eq!(algorithm, RSA_SHA256);
+        assert_eq!(raw.len(), key_width(&key), "as wide as the modulus");
+        assert!(key.verify(b"session", &signature).is_ok());
         let failure = key
-            .verify(b"session", &signature_blob(RSA, &raw))
+            .verify(b"session", &signature_blob(RSA, raw))
             .expect_err("refused");
         assert!(failure.message.contains("SHA-1"));
+    }
+
+    fn key_width(key: &PublicKey) -> usize {
+        match &key.material {
+            Material::Rsa(key) => rsa::traits::PublicKeyParts::size(key),
+            _ => 0,
+        }
     }
 
     #[test]

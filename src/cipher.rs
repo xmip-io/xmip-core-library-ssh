@@ -126,20 +126,35 @@ impl Cipher for AesCtrHmac {
     }
 }
 
-/// The two directions of the negotiated suite, keyed from the shared secret
-/// `k` (already `mpint`-encoded), the exchange hash `h` and the session id.
+/// The ciphers one end sends and receives with, keyed from the shared
+/// secret `k` (already `mpint`-encoded), the exchange hash `h` and the
+/// session id: a client sends with the client-to-server keys and receives
+/// with the server-to-client ones, a server the other way round (RFC 4253
+/// section 7.2). Both ends of the key exchange take theirs here. Until
+/// 2026-12-06 each end sent with the other direction's keys, which only
+/// another Xmip, making the same mistake, could open.
+///
+/// # Errors
+/// Where a key or IV came out the wrong length.
+pub fn directions(
+    k: &[u8],
+    h: &[u8],
+    session_id: &[u8],
+    client: bool,
+) -> Result<(Box<dyn Cipher>, Box<dyn Cipher>)> {
+    let sending = suite(k, h, session_id, client)?;
+    let receiving = suite(k, h, session_id, !client)?;
+    Ok((sending, receiving))
+}
+
+/// One direction of the negotiated suite, keyed as [`directions`] keys it.
 ///
 /// The letters are RFC 4253 section 7.2: A and B are the IVs, C and D the
 /// encryption keys, E and F the integrity keys, client-to-server first.
 ///
 /// # Errors
 /// Where a key or IV came out the wrong length.
-pub fn suite(
-    k: &[u8],
-    h: &[u8],
-    session_id: &[u8],
-    client_to_server: bool,
-) -> Result<Box<dyn Cipher>> {
+fn suite(k: &[u8], h: &[u8], session_id: &[u8], client_to_server: bool) -> Result<Box<dyn Cipher>> {
     let (iv, key, mac) = if client_to_server {
         (b'A', b'C', b'E')
     } else {
@@ -270,6 +285,76 @@ mod tests {
         };
         assert!(tag_ok, "the code covers the sequence number and the packet");
         let _ = &mut opener;
+    }
+
+    /// The shared secret and exchange hash the direction tests key from.
+    const K: &[u8] = b"\x00\x00\x00\x01\x2a";
+    const H: [u8; 32] = [0x11; 32];
+
+    /// `wire`, sealed for sequence number `seq`, opened by the keys the
+    /// letters `iv`, `key` and `mac` derive: its payload where they are the
+    /// keys it was sealed with, none where its code does not agree.
+    fn opened_by(wire: &[u8], seq: u32, (iv, key, mac): (u8, u8, u8)) -> Option<Vec<u8>> {
+        let mut opener = AesCtrHmac::new(
+            &derive(K, &H, key, &H, 32),
+            &derive(K, &H, iv, &H, 16),
+            &derive(K, &H, mac, &H, 32),
+        )
+        .expect("cipher");
+        let (sealed, tag) = wire.split_at(wire.len() - 32);
+        let mut packet = sealed.to_vec();
+        opener.cipher.apply_keystream(&mut packet);
+        opener
+            .mac(seq, &packet)
+            .verify(tag)
+            .then(|| unframe(&packet[4..]).expect("framed"))
+    }
+
+    /// Until 2026-12-06 a client sent with the server-to-client keys, so the
+    /// first encrypted packet to any other SSH server failed its code.
+    #[test]
+    fn a_client_sends_with_the_client_to_server_keys_and_a_server_with_the_others() {
+        let (mut client, _) = directions(K, &H, &H, true).expect("the client's");
+        let (mut server, _) = directions(K, &H, &H, false).expect("the server's");
+        let from_client = client.seal(3, b"to the server").expect("sealed");
+        let from_server = server.seal(3, b"to the client").expect("sealed");
+
+        let client_to_server = (b'A', b'C', b'E');
+        let server_to_client = (b'B', b'D', b'F');
+        assert_eq!(
+            opened_by(&from_client, 3, client_to_server).as_deref(),
+            Some(&b"to the server"[..])
+        );
+        assert_eq!(opened_by(&from_client, 3, server_to_client), None);
+        assert_eq!(
+            opened_by(&from_server, 3, server_to_client).as_deref(),
+            Some(&b"to the client"[..])
+        );
+        assert_eq!(opened_by(&from_server, 3, client_to_server), None);
+    }
+
+    #[test]
+    fn what_each_end_seals_the_other_opens() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
+        let mut near =
+            TcpStream::connect(listener.local_addr().expect("an address")).expect("connected");
+        let (mut far, _) = listener.accept().expect("accepted");
+        let (mut client_sends, mut client_reads) = directions(K, &H, &H, true).expect("client");
+        let (mut server_sends, mut server_reads) = directions(K, &H, &H, false).expect("server");
+
+        near.write_all(&client_sends.seal(0, b"hello").expect("sealed"))
+            .expect("written");
+        far.write_all(&server_sends.seal(0, b"welcome").expect("sealed"))
+            .expect("written");
+        let mut at_far = BufReader::new(far.try_clone().expect("a reader"));
+        let mut at_near = BufReader::new(near.try_clone().expect("a reader"));
+
+        assert_eq!(server_reads.open(0, &mut at_far).expect("opened"), b"hello");
+        assert_eq!(
+            client_reads.open(0, &mut at_near).expect("opened"),
+            b"welcome"
+        );
     }
 
     #[test]

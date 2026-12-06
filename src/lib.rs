@@ -9,12 +9,15 @@
 //!   read.rs         SshRead: boolean, string, text, mpint, name-list off codec's cursor
 //!   write.rs        SshWrite: the same laid out beside codec's byte writer
 //! the transport layer (RFC 4253)
-//!   packet.rs       Conn: the binary packet protocol over a TCP connection
-//!   cipher.rs       aes256-ctr with hmac-sha2-256, and the key derivation
+//!   packet.rs       Conn: the binary packet protocol over a TCP connection,
+//!                   and what any peer may send at any time dealt with once
+//!   cipher.rs       aes256-ctr with hmac-sha2-256, the key derivation, and
+//!                   each direction's keys
 //!   kex.rs          curve25519-sha256 with an ssh-ed25519 host key
 //! above it
 //!   userauth.rs     RFC 4252: a password or a public key, and the signed data
 //!   channel.rs      RFC 4254: one session channel and a subsystem over it
+//!   window.rs       its flow control: each direction held to its window
 //! keys
 //!   key.rs          PublicKey: ssh-ed25519, ecdsa-sha2-nistp256, ssh-rsa, and
 //!                   their signatures checked, Ed25519 strictly, and made
@@ -50,6 +53,7 @@ pub mod packet;
 pub mod private_key;
 mod read;
 pub mod userauth;
+mod window;
 mod write;
 
 pub use fingerprint::Fingerprint;

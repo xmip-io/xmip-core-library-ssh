@@ -4,18 +4,48 @@
 //! taken apart with codec's `Cursor` and [`crate::SshRead`]; a [`Conn`] carries it
 //! over a connection, in the clear before the keys are exchanged and under
 //! a [`Cipher`] after.
+//!
+//! **What any peer may send at any time is dealt with here, once** (RFC
+//! 4253 section 11, RFC 4252 section 5.4, RFC 4254 section 4): an
+//! `SSH_MSG_IGNORE`, an `SSH_MSG_DEBUG` and a user authentication banner
+//! are passed over, a global request is turned down — answered where it
+//! asks for an answer, as `OpenSSH`'s `hostkeys-00@openssh.com` after a
+//! login does not and its keepalive does — and a disconnect or a message
+//! the peer did not implement ends the conversation in words. Every reader
+//! above, the key exchange, user authentication and the channel, takes
+//! messages through [`Conn::recv`] and so never sees them. Until 2026-12-06
+//! each was taken for the message the reader waited for, and refused.
 
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 
+use codec::cursor::Cursor;
 use net::NetError;
 
-use crate::Result;
 use crate::cipher::Cipher;
+use crate::{Result, SshRead};
 
 /// The largest binary packet accepted, so a bad length cannot ask for a
 /// gigabyte. Channel data is chunked well under this.
 pub const MAX_PACKET: usize = 262_144;
+
+/// The peer ends the connection (RFC 4253 section 11.1).
+const DISCONNECT: u8 = 1;
+/// Nothing, to be passed over (section 11.2).
+const IGNORE: u8 = 2;
+/// The peer did not implement a message this end sent (section 11.4).
+const UNIMPLEMENTED: u8 = 3;
+/// A note for a person debugging, to be passed over (section 11.3).
+const DEBUG: u8 = 4;
+/// Text a server shows before a login is admitted (RFC 4252 section 5.4).
+const USERAUTH_BANNER: u8 = 53;
+/// A request for the whole connection (RFC 4254 section 4).
+const GLOBAL_REQUEST: u8 = 80;
+/// Its refusal.
+const REQUEST_FAILURE: u8 = 82;
+
+/// The most of a peer's own words a refusal quotes.
+const QUOTED: usize = 120;
 
 /// A connection carrying binary packets, its two directions counted so the
 /// message authentication code covers the sequence number (RFC 4253
@@ -88,14 +118,36 @@ impl Conn {
             .map_err(|error| NetError::from_io("flushing a packet", &error))
     }
 
-    /// Take one message, opened by the incoming cipher.
+    /// Take the next message a reader waits for, opened by the incoming
+    /// cipher: what any peer may send at any time dealt with first, as the
+    /// module says.
     ///
     /// # Errors
-    /// Where the socket, the cipher or the message authentication failed.
+    /// Where the socket, the cipher or the message authentication failed,
+    /// or the peer disconnected or did not implement what was sent it.
     pub fn recv(&mut self) -> Result<Vec<u8>> {
-        let payload = self.rx.open(self.rx_seq, &mut self.reader)?;
-        self.rx_seq = self.rx_seq.wrapping_add(1);
-        Ok(payload)
+        loop {
+            let payload = self.rx.open(self.rx_seq, &mut self.reader)?;
+            self.rx_seq = self.rx_seq.wrapping_add(1);
+            match payload.first().copied() {
+                Some(IGNORE | DEBUG | USERAUTH_BANNER) => {}
+                Some(GLOBAL_REQUEST) => self.turn_down(&payload)?,
+                Some(DISCONNECT) => return Err(disconnected(&payload)),
+                Some(UNIMPLEMENTED) => return Err(unimplemented(&payload)),
+                _ => return Ok(payload),
+            }
+        }
+    }
+
+    /// Turn the global request `payload` down, answering it where it asks
+    /// for an answer: this end grants none.
+    fn turn_down(&mut self, payload: &[u8]) -> Result<()> {
+        let mut reader = Cursor::new(&payload[1..]);
+        let _name = reader.string()?;
+        if reader.boolean()? {
+            self.send(&[REQUEST_FAILURE])?;
+        }
+        Ok(())
     }
 
     /// Take one message and insist on its message number.
@@ -126,5 +178,119 @@ impl Conn {
     #[must_use]
     pub const fn socket(&self) -> &TcpStream {
         &self.writer
+    }
+}
+
+/// Why the peer disconnected, from its `SSH_MSG_DISCONNECT`: its reason
+/// code and its own words, at most [`QUOTED`] of them, nothing that is not
+/// printable.
+fn disconnected(payload: &[u8]) -> NetError {
+    let mut reader = Cursor::new(&payload[1..]);
+    let reason = reader.u32_be().unwrap_or_default();
+    let said = reader.string().unwrap_or_default();
+    let words: String = String::from_utf8_lossy(said)
+        .chars()
+        .filter(|letter| !letter.is_control())
+        .take(QUOTED)
+        .collect();
+    NetError::new(format!(
+        "the peer disconnected, reason {reason}: \"{words}\""
+    ))
+}
+
+/// What the peer's `SSH_MSG_UNIMPLEMENTED` says: the sequence number of the
+/// message it did not implement, whose answer will never come.
+fn unimplemented(payload: &[u8]) -> NetError {
+    let sequence = Cursor::new(&payload[1..]).u32_be().unwrap_or_default();
+    NetError::new(format!(
+        "the peer did not implement the message this end sent as packet {sequence}"
+    ))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::SshWrite;
+    use codec::writer::ByteWriter;
+
+    /// Two connections in the clear, one each end of a loopback socket,
+    /// each read waiting at most five seconds.
+    pub(crate) fn pair() -> (Conn, Conn) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
+        let near =
+            TcpStream::connect(listener.local_addr().expect("an address")).expect("connected");
+        let (far, _) = listener.accept().expect("accepted");
+        for socket in [&near, &far] {
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("a timeout");
+        }
+        (Conn::new(near).expect("near"), Conn::new(far).expect("far"))
+    }
+
+    fn global_request(name: &str, want_reply: bool) -> Vec<u8> {
+        let mut request = Vec::new();
+        request
+            .byte(GLOBAL_REQUEST)
+            .string(name.as_bytes())
+            .boolean(want_reply);
+        request
+    }
+
+    #[test]
+    fn what_a_peer_may_send_at_any_time_is_passed_over_and_a_request_turned_down() {
+        let (mut near, mut far) = pair();
+        let mut ignore = Vec::new();
+        ignore.byte(IGNORE).string(b"padding");
+        let mut debug = Vec::new();
+        debug
+            .byte(DEBUG)
+            .boolean(true)
+            .string(b"a note")
+            .string(b"");
+        let mut banner = Vec::new();
+        banner
+            .byte(USERAUTH_BANNER)
+            .string(b"Authorized use only")
+            .string(b"");
+        for message in [
+            ignore,
+            debug,
+            banner,
+            global_request("hostkeys-00@openssh.com", false),
+            global_request("keepalive@openssh.com", true),
+        ] {
+            far.send(&message).expect("sent");
+        }
+        far.send(&[42, 1, 2]).expect("sent");
+
+        assert_eq!(near.recv().expect("the message waited for"), [42, 1, 2]);
+        // One answer, to the one request that asked for an answer.
+        far.send(&[43]).expect("sent");
+        assert_eq!(far.recv().expect("answered"), [REQUEST_FAILURE]);
+        near.send(&[44]).expect("sent");
+        assert_eq!(far.recv().expect("nothing between"), [44]);
+        assert_eq!(near.recv().expect("next"), [43]);
+    }
+
+    #[test]
+    fn a_disconnect_and_a_message_the_peer_did_not_implement_end_in_words() {
+        let (mut near, mut far) = pair();
+        let mut disconnect = Vec::new();
+        disconnect
+            .byte(DISCONNECT)
+            .u32_be(11)
+            .string(b"bye\r\n\x07now")
+            .string(b"");
+        far.send(&disconnect).expect("sent");
+        let said = near.recv().expect_err("disconnected").message;
+        assert!(said.contains("reason 11"), "{said}");
+        assert!(said.contains("\"byenow\""), "{said}");
+
+        let mut unimplemented = Vec::new();
+        unimplemented.byte(UNIMPLEMENTED).u32_be(7);
+        far.send(&unimplemented).expect("sent");
+        let said = near.recv().expect_err("unimplemented").message;
+        assert!(said.contains("packet 7"), "{said}");
     }
 }

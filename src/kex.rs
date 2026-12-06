@@ -160,10 +160,8 @@ pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
 
     conn.send(&[NEWKEYS])?;
     conn.expect(NEWKEYS, "the server's new keys")?;
-    conn.rekey(
-        crate::cipher::suite(&k_mpint, &hash, &hash, false)?,
-        crate::cipher::suite(&k_mpint, &hash, &hash, true)?,
-    );
+    let (sending, receiving) = crate::cipher::directions(&k_mpint, &hash, &hash, true)?;
+    conn.rekey(sending, receiving);
     Ok(Exchanged {
         session_id: hash,
         host_key: k_s,
@@ -211,10 +209,8 @@ pub fn server(conn: &mut Conn, host: &SigningKey, v_c: &str, v_s: &str) -> Resul
 
     conn.send(&[NEWKEYS])?;
     conn.expect(NEWKEYS, "the client's new keys")?;
-    conn.rekey(
-        crate::cipher::suite(&k_mpint, &hash, &hash, true)?,
-        crate::cipher::suite(&k_mpint, &hash, &hash, false)?,
-    );
+    let (sending, receiving) = crate::cipher::directions(&k_mpint, &hash, &hash, false)?;
+    conn.rekey(sending, receiving);
     Ok(Exchanged {
         session_id: hash,
         host_key: k_s,

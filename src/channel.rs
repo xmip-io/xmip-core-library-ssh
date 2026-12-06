@@ -4,6 +4,16 @@
 //! protocol above frames its own packets over that stream, so a single
 //! packet may cross more than one `SSH_MSG_CHANNEL_DATA` and the reader
 //! reassembles it.
+//!
+//! Each direction is held to its window (`window.rs`): the peer is
+//! granted more as what it sent is read, and this end sends no more than
+//! it was granted, waiting for more. What the peer says on the channel
+//! beside its data is dealt with as it comes: a window granted is counted,
+//! a request — `OpenSSH`'s `exit-status`, its `keepalive@openssh.com` — is
+//! turned down, answered where it asks for an answer, and data on another
+//! stream, a subsystem's diagnostics on its standard error, is counted
+//! against the window and passed over. Until 2026-12-06 any of them but a
+//! window granted was refused, and the windows were not kept.
 
 use std::collections::VecDeque;
 
@@ -12,6 +22,7 @@ use codec::writer::ByteWriter;
 use net::NetError;
 
 use crate::packet::Conn;
+use crate::window::{MAX_CHANNEL_PACKET, WINDOW, Window};
 use crate::{Result, SshRead, SshWrite};
 
 /// Open a channel.
@@ -22,6 +33,8 @@ const CHANNEL_OPEN_CONFIRMATION: u8 = 91;
 const CHANNEL_WINDOW_ADJUST: u8 = 93;
 /// Carry channel bytes.
 const CHANNEL_DATA: u8 = 94;
+/// Carry bytes of another stream, a standard error.
+const CHANNEL_EXTENDED_DATA: u8 = 95;
 /// The peer will send no more.
 const CHANNEL_EOF: u8 = 96;
 /// The peer is done with the channel.
@@ -30,24 +43,50 @@ pub const CHANNEL_CLOSE: u8 = 97;
 const CHANNEL_REQUEST: u8 = 98;
 /// The request was granted.
 const CHANNEL_SUCCESS: u8 = 99;
+/// The request was turned down.
+const CHANNEL_FAILURE: u8 = 100;
 
-/// The window each side offers: larger than the ceiling, so a whole file
-/// crosses without a window adjustment.
-const INITIAL_WINDOW: u32 = 0x0400_0000;
-/// The most one channel-data message carries.
-const MAX_CHANNEL_PACKET: usize = 32_768;
+/// The requests a far end turns down before the subsystem's, an
+/// environment variable each, as `OpenSSH`'s client sends: more is a
+/// client that asks for something else.
+const MOST_REQUESTS: usize = 16;
 
-/// A session channel as a byte stream, with the peer's channel number and the
-/// bytes it has sent that the protocol above has not yet read.
+/// The most one read of the stream holds whole.
+const ONE_READ: &str = "one SSH channel read holds";
+
+/// A session channel as a byte stream, with the peer's channel number, the
+/// bytes it has sent that the protocol above has not yet read, and the two
+/// windows.
 pub struct Channel<'conn> {
     conn: &'conn mut Conn,
     remote_id: u32,
     incoming: VecDeque<u8>,
+    window: Window,
     eof: bool,
     closed: bool,
 }
 
+/// What one message on the channel was, to the reader that took it.
+enum Heard {
+    /// Data, a window, an end or a request turned down: the channel moved.
+    Moved,
+    /// The answer to this end's own request: granted or not.
+    Answered(bool),
+}
+
 impl<'conn> Channel<'conn> {
+    /// A channel to the peer's `remote_id`, its windows `window`.
+    const fn new(conn: &'conn mut Conn, remote_id: u32, window: Window) -> Self {
+        Self {
+            conn,
+            remote_id,
+            incoming: VecDeque::new(),
+            window,
+            eof: false,
+            closed: false,
+        }
+    }
+
     /// Open a session channel and start `subsystem` on it (the client).
     ///
     /// # Errors
@@ -57,14 +96,16 @@ impl<'conn> Channel<'conn> {
         open.byte(CHANNEL_OPEN)
             .string(b"session")
             .u32_be(0)
-            .u32_be(INITIAL_WINDOW)
-            .u32_be(u32::try_from(MAX_CHANNEL_PACKET).unwrap_or(u32::MAX));
+            .u32_be(WINDOW)
+            .u32_be(MAX_CHANNEL_PACKET);
         conn.send(&open)?;
 
         let confirmation = conn.expect(CHANNEL_OPEN_CONFIRMATION, "the channel confirmation")?;
         let mut reader = Cursor::new(&confirmation[1..]);
         let _local = reader.u32_be()?;
         let remote_id = reader.u32_be()?;
+        let window = Window::new(reader.u32_be()?, reader.u32_be()?);
+        let mut channel = Self::new(conn, remote_id, window);
 
         let mut request = Vec::new();
         request
@@ -73,20 +114,13 @@ impl<'conn> Channel<'conn> {
             .string(b"subsystem")
             .boolean(true)
             .string(subsystem.as_bytes());
-        conn.send(&request)?;
-        conn.expect(CHANNEL_SUCCESS, "the subsystem confirmation")?;
-
-        Ok(Self {
-            conn,
-            remote_id,
-            incoming: VecDeque::new(),
-            eof: false,
-            closed: false,
-        })
+        channel.conn.send(&request)?;
+        channel.answered("the subsystem")?;
+        Ok(channel)
     }
 
     /// Accept a session channel and the request for `subsystem` on it (the
-    /// far end).
+    /// far end), turning down what the client asks before it.
     ///
     /// # Errors
     /// Where the open was not a session or the request not `subsystem`.
@@ -97,53 +131,101 @@ impl<'conn> Channel<'conn> {
             return Err(NetError::new("a channel open that was not for a session"));
         }
         let remote_id = reader.u32_be()?;
+        let window = Window::new(reader.u32_be()?, reader.u32_be()?);
 
         let mut confirmation = Vec::new();
         confirmation
             .byte(CHANNEL_OPEN_CONFIRMATION)
             .u32_be(remote_id)
             .u32_be(0)
-            .u32_be(INITIAL_WINDOW)
-            .u32_be(u32::try_from(MAX_CHANNEL_PACKET).unwrap_or(u32::MAX));
+            .u32_be(WINDOW)
+            .u32_be(MAX_CHANNEL_PACKET);
         conn.send(&confirmation)?;
-
-        let request = conn.expect(CHANNEL_REQUEST, "a channel request")?;
-        let mut reader = Cursor::new(&request[1..]);
-        let _recipient = reader.u32_be()?;
-        if reader.string()? != b"subsystem" {
-            return Err(NetError::new("a channel request that was not a subsystem"));
-        }
-        let _want_reply = reader.boolean()?;
-        let asked = reader.text()?;
-        if asked != subsystem {
-            return Err(NetError::new(format!(
-                "the subsystem '{asked}' where {subsystem} was due"
-            )));
-        }
-        conn.send(&{
-            let mut ok = Vec::new();
-            ok.byte(CHANNEL_SUCCESS).u32_be(remote_id);
-            ok
-        })?;
-
-        Ok(Self {
-            conn,
-            remote_id,
-            incoming: VecDeque::new(),
-            eof: false,
-            closed: false,
-        })
+        let mut channel = Self::new(conn, remote_id, window);
+        channel.subsystem_asked(subsystem)?;
+        Ok(channel)
     }
 
-    /// Write `bytes` to the channel, split to the peer's packet size.
+    /// Wait for the request to start `subsystem` and grant it, turning
+    /// down each other request before it.
+    fn subsystem_asked(&mut self, subsystem: &str) -> Result<()> {
+        for _ in 0..MOST_REQUESTS {
+            let request = self.conn.expect(CHANNEL_REQUEST, "a channel request")?;
+            let mut reader = Cursor::new(&request[1..]);
+            let _recipient = reader.u32_be()?;
+            let kind = reader.string()?;
+            let want_reply = reader.boolean()?;
+            if kind != b"subsystem" {
+                if want_reply {
+                    self.answer(CHANNEL_FAILURE)?;
+                }
+                continue;
+            }
+            let asked = reader.text()?;
+            if asked != subsystem {
+                return Err(NetError::new(format!(
+                    "the subsystem '{asked}' where {subsystem} was due"
+                )));
+            }
+            return self.answer(CHANNEL_SUCCESS);
+        }
+        Err(NetError::new(format!(
+            "a client that asked {MOST_REQUESTS} things before the subsystem"
+        )))
+    }
+
+    /// Answer the peer's request on the channel: `answer` is
+    /// [`CHANNEL_SUCCESS`] or [`CHANNEL_FAILURE`].
+    fn answer(&mut self, answer: u8) -> Result<()> {
+        let mut said = Vec::new();
+        said.byte(answer).u32_be(self.remote_id);
+        self.conn.send(&said)
+    }
+
+    /// Wait for the answer to this end's request for `what`.
+    fn answered(&mut self, what: &str) -> Result<()> {
+        loop {
+            if self.closed {
+                return Err(NetError::new(format!(
+                    "the peer closed the channel before it answered {what}"
+                )));
+            }
+            match self.heard(0)? {
+                Heard::Answered(true) => return Ok(()),
+                Heard::Answered(false) => {
+                    return Err(NetError::new(format!("the peer turned down {what}")));
+                }
+                Heard::Moved => {}
+            }
+        }
+    }
+
+    /// Write `bytes` to the channel, each message no more than the peer
+    /// said one carries and all of them no more than it granted, waiting
+    /// for it to grant more.
     ///
     /// # Errors
-    /// Where the socket failed.
+    /// Where the socket failed, or the peer closed the channel before it
+    /// granted room for all of it.
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        for chunk in bytes.chunks(MAX_CHANNEL_PACKET) {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let take = self.window.sendable(rest.len());
+            if take == 0 {
+                if self.closed {
+                    return Err(NetError::new(
+                        "the peer closed the channel before it took what was written",
+                    ));
+                }
+                self.pump(0)?;
+                continue;
+            }
+            let (chunk, after) = rest.split_at(take);
             let mut data = Vec::new();
             data.byte(CHANNEL_DATA).u32_be(self.remote_id).string(chunk);
             self.conn.send(&data)?;
+            self.window.sent(take);
+            rest = after;
         }
         Ok(())
     }
@@ -151,42 +233,78 @@ impl<'conn> Channel<'conn> {
     /// Read exactly `n` bytes from the channel stream.
     ///
     /// # Errors
-    /// Where the channel closed before `n` bytes had arrived.
+    /// Where `n` is more than one read holds (`net::MAX_BODY`), or the
+    /// channel ended before `n` bytes had arrived.
     pub fn read_exact(&mut self, n: usize) -> Result<Vec<u8>> {
+        net::ceiling::within(n, net::MAX_BODY, ONE_READ)?;
         while self.incoming.len() < n {
-            if !self.pump()? {
+            if self.done() {
                 return Err(NetError::new(
                     "the channel closed before the reply was complete",
                 ));
             }
+            self.pump(n)?;
         }
         Ok(self.incoming.drain(..n).collect())
     }
 
-    /// Read one more message off the connection into the channel state,
-    /// returning whether more may yet come.
-    fn pump(&mut self) -> Result<bool> {
+    /// Read one more message off the connection into the channel state, a
+    /// reader waiting for `need` bytes in all.
+    fn pump(&mut self, need: usize) -> Result<()> {
+        match self.heard(need)? {
+            Heard::Moved => Ok(()),
+            Heard::Answered(_) => Err(NetError::new(
+                "an answer on the channel to a request this end did not make",
+            )),
+        }
+    }
+
+    /// The next message on the channel, taken into its state: the peer
+    /// granted more first where what it may send and what is held fell
+    /// short (`Window::grant`), so it is never left waiting on this end.
+    fn heard(&mut self, need: usize) -> Result<Heard> {
+        if let Some(more) = self.window.grant(self.incoming.len(), need) {
+            let mut adjust = Vec::new();
+            adjust
+                .byte(CHANNEL_WINDOW_ADJUST)
+                .u32_be(self.remote_id)
+                .u32_be(more);
+            self.conn.send(&adjust)?;
+        }
         let message = self.conn.recv()?;
+        let mut reader = Cursor::new(message.get(1..).unwrap_or_default());
         match message.first().copied() {
             Some(CHANNEL_DATA) => {
-                let mut reader = Cursor::new(&message[1..]);
                 let _recipient = reader.u32_be()?;
-                self.incoming.extend(reader.string()?.iter().copied());
-                Ok(true)
+                let data = reader.string()?;
+                self.window.received(data.len())?;
+                self.incoming.extend(data.iter().copied());
             }
-            Some(CHANNEL_WINDOW_ADJUST) => Ok(true),
-            Some(CHANNEL_EOF) => {
-                self.eof = true;
-                Ok(!self.incoming.is_empty())
+            Some(CHANNEL_EXTENDED_DATA) => {
+                let (_recipient, _stream) = (reader.u32_be()?, reader.u32_be()?);
+                self.window.received(reader.string()?.len())?;
             }
-            Some(CHANNEL_CLOSE) => {
-                self.closed = true;
-                Ok(!self.incoming.is_empty())
+            Some(CHANNEL_WINDOW_ADJUST) => {
+                let _recipient = reader.u32_be()?;
+                self.window.adjusted(reader.u32_be()?);
             }
-            other => Err(NetError::new(format!(
-                "an unexpected message {other:?} on the channel"
-            ))),
+            Some(CHANNEL_EOF) => self.eof = true,
+            Some(CHANNEL_CLOSE) => self.closed = true,
+            Some(CHANNEL_REQUEST) => {
+                let (_recipient, _kind) = (reader.u32_be()?, reader.string()?);
+                if reader.boolean()? {
+                    self.answer(CHANNEL_FAILURE)?;
+                }
+            }
+            Some(CHANNEL_SUCCESS) => return Ok(Heard::Answered(true)),
+            Some(CHANNEL_FAILURE) => return Ok(Heard::Answered(false)),
+            other => {
+                return Err(NetError::new(format!(
+                    "an unexpected message {other:?} on the channel"
+                )));
+            }
         }
+        Ok(Heard::Moved)
     }
 
     /// Whether the peer has said it will send no more.
@@ -196,26 +314,21 @@ impl<'conn> Channel<'conn> {
     }
 
     /// The next length-prefixed frame off the stream, or `None` where the
-    /// channel ended cleanly with nothing more to give — which is how the far
-    /// end learns the client is done rather than by an error.
+    /// channel ended with no whole header left to give — which is how the
+    /// far end learns the client is done rather than by an error.
     ///
     /// # Errors
     /// Where the socket failed or a frame was cut short.
     pub fn read_frame(&mut self) -> Result<Option<Vec<u8>>> {
-        loop {
-            if self.incoming.len() >= 4 {
-                break;
-            }
-            if self.done() && self.incoming.is_empty() {
+        while self.incoming.len() < 4 {
+            if self.done() {
                 return Ok(None);
             }
-            if !self.pump()? && self.incoming.len() < 4 {
-                return Ok(None);
-            }
+            self.pump(4)?;
         }
         let header: Vec<u8> = self.incoming.iter().take(4).copied().collect();
         let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let full = self.read_exact(4 + length)?;
+        let full = self.read_exact(4usize.saturating_add(length))?;
         Ok(Some(full[4..].to_vec()))
     }
 
@@ -243,3 +356,6 @@ impl<'conn> Channel<'conn> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

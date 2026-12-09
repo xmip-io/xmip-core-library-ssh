@@ -170,7 +170,8 @@ impl PublicKey {
                 // RFC 8332 has the signature as wide as the modulus; some
                 // clients drop its leading zeros, and the check wants them.
                 let width = rsa::traits::PublicKeyParts::size(key);
-                let mut whole = vec![0u8; width.saturating_sub(raw.len())];
+                let mut whole = Vec::with_capacity(width.max(raw.len()));
+                whole.resize(width.saturating_sub(raw.len()), 0);
                 whole.extend_from_slice(raw);
                 let key = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(key.clone());
                 rsa::pkcs1v15::Signature::try_from(whole.as_slice())
@@ -310,13 +311,15 @@ mod tests {
     #[test]
     fn an_ed25519_key_reads_back_from_its_blob_and_verifies_what_its_private_half_signed() {
         let (signing, key) = ed25519_pair(7);
-        let read = PublicKey::parse(key.blob()).expect("a key");
+        let read = PublicKey::parse(key.blob()).expect("a key should read");
         let signature = sign_ed25519(&signing, b"session");
 
         assert_eq!(read.algorithm(), ED25519);
         assert_eq!(read.fingerprint(), key.fingerprint());
         assert!(read.verify(b"session", &signature).is_ok());
-        let failure = read.verify(b"another", &signature).expect_err("refused");
+        let failure = read
+            .verify(b"another", &signature)
+            .expect_err("it should be refused");
         assert!(failure.message.contains("does not verify"));
     }
 
@@ -328,7 +331,7 @@ mod tests {
         let mut identity = [0u8; 32];
         identity[0] = 1;
         blob.string(ED25519.as_bytes()).string(&identity);
-        let weak = PublicKey::parse(&blob).expect("a point");
+        let weak = PublicKey::parse(&blob).expect("a point should read");
         let mut signature = [0u8; 64];
         signature[0] = 1;
         assert!(
@@ -338,7 +341,7 @@ mod tests {
     }
 
     fn hex(digits: &str) -> Vec<u8> {
-        codec::hex::decode(digits).expect("hex")
+        codec::hex::decode(digits).expect("the hex should decode")
     }
 
     /// RFC 8032 section 7.1, TEST 1: the empty message, its signature the
@@ -346,8 +349,9 @@ mod tests {
     #[test]
     fn an_ed25519_signature_is_rfc_8032s_and_its_blob_rfc_8709s() {
         let secret = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
-        let signing =
-            ed25519_dalek::SigningKey::from_bytes(&secret.try_into().expect("thirty-two"));
+        let signing = ed25519_dalek::SigningKey::from_bytes(
+            &secret.try_into().expect("it should be thirty-two bytes"),
+        );
         let public = PublicKey::ed25519(&signing.verifying_key());
         let mut blob = Vec::new();
         blob.string(ED25519.as_bytes()).string(&hex(
@@ -374,7 +378,7 @@ mod tests {
         let signing = p256::ecdsa::SigningKey::from_slice(&hex(
             "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
         ))
-        .expect("a scalar");
+        .expect("a scalar should read");
         let public = PublicKey::p256(p256::ecdsa::VerifyingKey::from(&signing));
         let mut point = vec![0x04];
         point.extend(hex(
@@ -398,7 +402,7 @@ mod tests {
 
         assert_eq!(public.blob(), blob);
         assert_eq!(sign_p256(&signing, b"sample"), expected);
-        let read = PublicKey::parse(&blob).expect("a key");
+        let read = PublicKey::parse(&blob).expect("a key should read");
         assert!(read.verify(b"sample", &expected).is_ok());
         assert!(read.verify(b"another", &expected).is_err());
     }
@@ -406,19 +410,20 @@ mod tests {
     #[test]
     fn an_rsa_key_verifies_rsa_sha2_256_and_refuses_sha_1_by_name() {
         use rsa::traits::PublicKeyParts;
-        let private = rsa::PrivateKey::new(&mut rand::rngs::SysRng, 2048).expect("a key");
+        let private =
+            rsa::PrivateKey::new(&mut rand::rngs::SysRng, 2048).expect("a key should read");
         let mut blob = Vec::new();
         blob.string(RSA.as_bytes());
         blob.mpint(&private.e_bytes());
         blob.mpint(&private.n_bytes());
         let made = PublicKey::rsa(private.to_public_key());
-        let key = PublicKey::parse(&blob).expect("key");
+        let key = PublicKey::parse(&blob).expect("a key should read");
         let signer = rsa::pkcs1v15::SigningKey::<Sha256>::new(private);
         let signature = sign_rsa_sha256(&signer, b"session");
         let mut reader = Cursor::new(&signature);
         let (algorithm, raw) = (
-            reader.text().expect("named"),
-            reader.string().expect("the signature"),
+            reader.text().expect("it should be named"),
+            reader.string().expect("the signature should read"),
         );
 
         assert_eq!(made.blob(), blob);
@@ -427,7 +432,7 @@ mod tests {
         assert!(key.verify(b"session", &signature).is_ok());
         let failure = key
             .verify(b"session", &signature_blob(RSA, raw))
-            .expect_err("refused");
+            .expect_err("it should be refused");
         assert!(failure.message.contains("SHA-1"));
     }
 
@@ -442,11 +447,11 @@ mod tests {
     fn a_blob_of_another_type_or_with_more_than_its_key_is_refused() {
         let mut dss = Vec::new();
         dss.string(b"ssh-dss");
-        let other = PublicKey::parse(&dss).expect_err("refused");
+        let other = PublicKey::parse(&dss).expect_err("it should be refused");
         let (_, key) = ed25519_pair(7);
         let mut longer = key.blob().to_vec();
         longer.push(0);
-        let more = PublicKey::parse(&longer).expect_err("refused");
+        let more = PublicKey::parse(&longer).expect_err("it should be refused");
 
         assert!(other.message.contains("'ssh-dss'"), "{other}");
         assert!(more.message.contains("more than its key"), "{more}");
@@ -457,7 +462,7 @@ mod tests {
         let (_, key) = ed25519_pair(7);
         let failure = key
             .verify(b"session", &[0, 0, 0, 9, b'x'])
-            .expect_err("truncated");
+            .expect_err("what is truncated should be refused");
         assert!(
             failure.message.contains("signature blob is malformed"),
             "{}",
@@ -465,7 +470,7 @@ mod tests {
         );
         let other = key
             .verify(b"session", &signature_blob(RSA_SHA256, &[0; 256]))
-            .expect_err("refused");
+            .expect_err("it should be refused");
         assert!(other.message.contains("'rsa-sha2-256'"));
     }
 }

@@ -64,6 +64,22 @@ pub struct Channel<'conn> {
     window: Window,
     eof: bool,
     closed: bool,
+    /// Each data message on its way, kept between them.
+    out: Vec<u8>,
+}
+
+/// Not the bytes buffered either way.
+impl core::fmt::Debug for Channel<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Channel")
+            .field("conn", &self.conn)
+            .field("remote_id", &self.remote_id)
+            .field("buffered", &self.incoming.len())
+            .field("window", &self.window)
+            .field("eof", &self.eof)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What one message on the channel was, to the reader that took it.
@@ -84,6 +100,7 @@ impl<'conn> Channel<'conn> {
             window,
             eof: false,
             closed: false,
+            out: Vec::new(),
         }
     }
 
@@ -221,9 +238,12 @@ impl<'conn> Channel<'conn> {
                 continue;
             }
             let (chunk, after) = rest.split_at(take);
-            let mut data = Vec::new();
-            data.byte(CHANNEL_DATA).u32_be(self.remote_id).string(chunk);
-            self.conn.send(&data)?;
+            self.out.clear();
+            self.out
+                .byte(CHANNEL_DATA)
+                .u32_be(self.remote_id)
+                .string(chunk);
+            self.conn.send(&self.out)?;
             self.window.sent(take);
             rest = after;
         }
@@ -326,10 +346,17 @@ impl<'conn> Channel<'conn> {
             }
             self.pump(4)?;
         }
-        let header: Vec<u8> = self.incoming.iter().take(4).copied().collect();
-        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let full = self.read_exact(4usize.saturating_add(length))?;
-        Ok(Some(full[4..].to_vec()))
+        let mut header = [0u8; 4];
+        for (slot, byte) in header.iter_mut().zip(&self.incoming) {
+            *slot = *byte;
+        }
+        let whole = usize::try_from(u32::from_be_bytes(header))
+            .ok()
+            .and_then(|length| length.checked_add(4))
+            .ok_or_else(|| NetError::new(format!("a frame longer than {ONE_READ}")))?;
+        let mut full = self.read_exact(whole)?;
+        full.drain(..4);
+        Ok(Some(full))
     }
 
     /// Say goodbye, from either end: end of data, then close, and take the

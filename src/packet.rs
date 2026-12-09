@@ -60,6 +60,17 @@ pub struct Conn {
     rx_seq: u32,
 }
 
+/// Not the ciphers, which hold the session's keys.
+impl core::fmt::Debug for Conn {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Conn")
+            .field("peer", &self.writer.peer_addr().ok())
+            .field("tx_seq", &self.tx_seq)
+            .field("rx_seq", &self.rx_seq)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Conn {
     /// A connection over `stream`, in the clear until [`Conn::rekey`].
     ///
@@ -230,16 +241,24 @@ pub(crate) mod tests {
     /// Two connections in the clear, one each end of a loopback socket,
     /// each read waiting at most five seconds.
     pub(crate) fn pair() -> (Conn, Conn) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
-        let near =
-            TcpStream::connect(listener.local_addr().expect("an address")).expect("connected");
-        let (far, _) = listener.accept().expect("accepted");
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("a local port should bind");
+        let near = TcpStream::connect(
+            listener
+                .local_addr()
+                .expect("the listener should have an address"),
+        )
+        .expect("it should connect");
+        let (far, _) = listener.accept().expect("a connection should be accepted");
         for socket in [&near, &far] {
             socket
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .expect("a timeout");
+                .expect("a timeout should be set");
         }
-        (Conn::new(near).expect("near"), Conn::new(far).expect("far"))
+        (
+            Conn::new(near).expect("the near end should not panic"),
+            Conn::new(far).expect("the far end should not panic"),
+        )
     }
 
     fn global_request(name: &str, want_reply: bool) -> Vec<u8> {
@@ -274,17 +293,23 @@ pub(crate) mod tests {
             global_request("hostkeys-00@openssh.com", false),
             global_request("keepalive@openssh.com", true),
         ] {
-            far.send(&message).expect("sent");
+            far.send(&message).expect("it should be sent");
         }
-        far.send(&[42, 1, 2]).expect("sent");
+        far.send(&[42, 1, 2]).expect("it should be sent");
 
-        assert_eq!(near.recv().expect("the message waited for"), [42, 1, 2]);
+        assert_eq!(
+            near.recv().expect("the message waited for should arrive"),
+            [42, 1, 2]
+        );
         // One answer, to the one request that asked for an answer.
-        far.send(&[43]).expect("sent");
-        assert_eq!(far.recv().expect("answered"), [REQUEST_FAILURE]);
-        near.send(&[44]).expect("sent");
-        assert_eq!(far.recv().expect("nothing between"), [44]);
-        assert_eq!(near.recv().expect("next"), [43]);
+        far.send(&[43]).expect("it should be sent");
+        assert_eq!(
+            far.recv().expect("it should be answered"),
+            [REQUEST_FAILURE]
+        );
+        near.send(&[44]).expect("it should be sent");
+        assert_eq!(far.recv().expect("nothing between should read"), [44]);
+        assert_eq!(near.recv().expect("the next should read"), [43]);
     }
 
     #[test]
@@ -296,15 +321,21 @@ pub(crate) mod tests {
             .u32_be(11)
             .string(b"bye\r\n\x07now")
             .string(b"");
-        far.send(&disconnect).expect("sent");
-        let said = near.recv().expect_err("disconnected").message;
+        far.send(&disconnect).expect("it should be sent");
+        let said = near
+            .recv()
+            .expect_err("a disconnected peer should end it")
+            .message;
         assert!(said.contains("reason 11"), "{said}");
         assert!(said.contains("\"byenow\""), "{said}");
 
         let mut unimplemented = Vec::new();
         unimplemented.byte(UNIMPLEMENTED).u32_be(7);
-        far.send(&unimplemented).expect("sent");
-        let said = near.recv().expect_err("unimplemented").message;
+        far.send(&unimplemented).expect("it should be sent");
+        let said = near
+            .recv()
+            .expect_err("what is not implemented should be refused")
+            .message;
         assert!(said.contains("packet 7"), "{said}");
     }
 }

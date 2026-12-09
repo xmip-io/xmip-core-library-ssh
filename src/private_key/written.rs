@@ -32,7 +32,8 @@ impl PrivateKey {
                 }
             },
             RSA => Self::rsa(
-                rsa::PrivateKey::new(&mut rand::rngs::SysRng, 2048).expect("an RSA key drawn"),
+                rsa::PrivateKey::new(&mut rand::rngs::SysRng, 2048)
+                    .expect("an RSA key should be drawn"),
             ),
             other => panic!("no key of the type '{other}' is drawn here"),
         }
@@ -59,7 +60,7 @@ impl PrivateKey {
         private.string(b"");
         // Padded to the cipher's block, eight for none: 1, 2, 3 and on.
         let padding = (8 - private.len() % 8) % 8;
-        private.extend((1..=padding).map(|n| u8::try_from(n).unwrap_or_default()));
+        private.extend((1..=8u8).take(padding));
         let mut whole = MAGIC.to_vec();
         whole.string(cipher.as_bytes()).string(b"none").string(b"");
         whole.extend(1u32.to_be_bytes());
@@ -99,7 +100,7 @@ impl PrivateKey {
                 let key: &rsa::PrivateKey = (**key).as_ref();
                 let coefficient = key
                     .crt_coefficient()
-                    .expect("a key of two primes has its coefficient");
+                    .expect("a key of two primes should have its coefficient");
                 let primes = key.primes();
                 out.mpint(&key.n_bytes()).mpint(&key.e_bytes());
                 for integer in [key.d(), &coefficient, &*primes[0], &*primes[1]] {

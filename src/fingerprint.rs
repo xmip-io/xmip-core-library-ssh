@@ -57,13 +57,18 @@ mod tests {
         let text = print.to_string();
         assert!(text.starts_with(PREFIX), "{text}");
         assert_eq!(text.len() - PREFIX.len(), 43, "{text}");
-        assert_eq!(Fingerprint::parse(&text).expect("read"), print);
         assert_eq!(
-            Fingerprint::parse(&format!("{text}=")).expect("padded"),
+            Fingerprint::parse(&text).expect("the read should succeed"),
             print
         );
         assert_eq!(
-            Fingerprint::parse(PRINTED).expect("read").to_string(),
+            Fingerprint::parse(&format!("{text}=")).expect("it should be padded"),
+            print
+        );
+        assert_eq!(
+            Fingerprint::parse(PRINTED)
+                .expect("the read should succeed")
+                .to_string(),
             PRINTED
         );
     }
@@ -71,7 +76,11 @@ mod tests {
     #[test]
     fn what_is_not_a_sha256_fingerprint_is_refused_saying_why() {
         let md5 = "MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48";
-        let refused = |text: &str| Fingerprint::parse(text).expect_err("refused").message;
+        let refused = |text: &str| {
+            Fingerprint::parse(text)
+                .expect_err("it should be refused")
+                .message
+        };
         assert!(refused(md5).contains("not SHA256"));
         assert!(refused("SHA256:nThbg6").contains("SHA-256 digest"));
         assert!(refused("SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY*").contains("digest"));

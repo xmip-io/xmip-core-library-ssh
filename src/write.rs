@@ -22,6 +22,9 @@ pub trait SshWrite {
     fn mpint(&mut self, magnitude: &[u8]) -> &mut Self;
 
     /// A `name-list`: the names comma-separated in one `string`.
+    ///
+    /// # Panics
+    /// Where the names and their commas are longer than a `uint32` counts.
     fn name_list(&mut self, names: &[&str]) -> &mut Self;
 }
 
@@ -31,7 +34,7 @@ impl<W: ByteWriter> SshWrite for W {
     }
 
     fn string(&mut self, value: &[u8]) -> &mut Self {
-        let length = u32::try_from(value.len()).expect("an SSH string of at most 4 GiB");
+        let length = u32::try_from(value.len()).expect("an SSH string should be at most 4 GiB");
         self.u32_be(length).bytes(value)
     }
 
@@ -43,12 +46,23 @@ impl<W: ByteWriter> SshWrite for W {
         if trimmed[0] & 0x80 == 0 {
             return self.string(trimmed);
         }
-        let length = u32::try_from(trimmed.len() + 1).expect("an SSH mpint of at most 4 GiB");
+        let length =
+            u32::try_from(trimmed.len() + 1).expect("an SSH mpint should be at most 4 GiB");
         self.u32_be(length).byte(0).bytes(trimmed)
     }
 
     fn name_list(&mut self, names: &[&str]) -> &mut Self {
-        self.string(names.join(",").as_bytes())
+        let commas = names.len().saturating_sub(1);
+        let length = names.iter().map(|name| name.len()).sum::<usize>() + commas;
+        let length = u32::try_from(length).expect("a name-list should be at most 4 GiB");
+        self.u32_be(length);
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                self.byte(b',');
+            }
+            self.bytes(name.as_bytes());
+        }
+        self
     }
 }
 

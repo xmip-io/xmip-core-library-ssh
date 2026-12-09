@@ -1,5 +1,5 @@
 //! A channel held to its two windows, and what a peer says beside its data,
-//! over a loopback socket in the clear: an Xmip end each side, or an end a
+//! over a loopback socket in the clear: a Xmip end each side, or an end a
 //! test speaks for the peer.
 
 use super::*;

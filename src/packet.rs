@@ -20,10 +20,11 @@ use std::io::{BufReader, Write};
 use std::net::TcpStream;
 
 use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
 use net::NetError;
 
 use crate::cipher::Cipher;
-use crate::{Result, SshRead};
+use crate::{Result, SshRead, SshWrite};
 
 /// The largest binary packet accepted, so a bad length cannot ask for a
 /// gigabyte. Channel data is chunked well under this.
@@ -167,6 +168,21 @@ impl Conn {
         }
     }
 
+    /// End the conversation in words: an `SSH_MSG_DISCONNECT` giving the
+    /// peer `reason` and `words` (RFC 4253 section 11.1).
+    ///
+    /// # Errors
+    /// Where the cipher or the socket failed.
+    pub fn disconnect(&mut self, reason: u32, words: &str) -> Result<()> {
+        let mut message = Vec::new();
+        message
+            .byte(DISCONNECT)
+            .u32_be(reason)
+            .string(words.as_bytes())
+            .string(b"");
+        self.send(&message)
+    }
+
     /// Switch both directions to the exchanged keys.
     pub fn rekey(&mut self, tx: Box<dyn Cipher>, rx: Box<dyn Cipher>) {
         self.tx = tx;
@@ -210,8 +226,6 @@ fn unimplemented(payload: &[u8]) -> NetError {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::SshWrite;
-    use codec::writer::ByteWriter;
 
     /// Two connections in the clear, one each end of a loopback socket,
     /// each read waiting at most five seconds.

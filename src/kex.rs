@@ -31,6 +31,9 @@ const KEX_ECDH_REPLY: u8 = 31;
 pub const SERVICE_REQUEST: u8 = 5;
 /// The message that grants it.
 pub const SERVICE_ACCEPT: u8 = 6;
+/// `SSH_DISCONNECT_KEY_EXCHANGE_FAILED`, the reason an aborted exchange
+/// gives the peer (RFC 4253 section 11.1, RFC 8731 section 3).
+const KEY_EXCHANGE_FAILED: u32 = 3;
 
 /// Our identification string, without the trailing carriage return and line
 /// feed the exchange adds.
@@ -121,11 +124,46 @@ fn shared_mpint(shared: &[u8]) -> Vec<u8> {
     writer
 }
 
+/// The shared secret our ephemeral `secret` and the `whose` ephemeral public
+/// key `peer` agree on, as the `mpint` the exchange hash and the key
+/// derivation take: both ends' one way to it. Refused in words where `peer`
+/// is not 32 bytes, or where the secret is not contributory: all zeros, as a
+/// public key of small order makes it whatever our secret is, so known to
+/// anyone (RFC 8731 section 3, RFC 7748 section 6.1). Until 2026-12-09 both
+/// ends took the secret whatever it was (open problem 379).
+fn agree(secret: &StaticSecret, peer: &[u8], whose: &str) -> Result<Vec<u8>> {
+    let peer = <[u8; 32]>::try_from(peer)
+        .map_err(|_| NetError::new(format!("a {whose} ephemeral key that is not 32 bytes")))?;
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+    if !shared.was_contributory() {
+        return Err(NetError::new(format!(
+            "a {whose} ephemeral key of small order, which makes the shared secret all zeros \
+             (RFC 8731 section 3)"
+        )));
+    }
+    Ok(shared_mpint(shared.as_bytes()))
+}
+
+/// Abort the exchange as RFC 8731 section 3 defines it: the peer told
+/// `refusal`'s words in an `SSH_MSG_DISCONNECT` of reason
+/// `SSH_DISCONNECT_KEY_EXCHANGE_FAILED`, and `refusal` returned, saying so
+/// too where the peer could not be told.
+fn abort(conn: &mut Conn, refusal: NetError) -> NetError {
+    match conn.disconnect(KEY_EXCHANGE_FAILED, &refusal.message) {
+        Ok(()) => refusal,
+        Err(unsent) => NetError::new(format!(
+            "{}; the peer was not told: {}",
+            refusal.message, unsent.message
+        )),
+    }
+}
+
 /// Drive the client's half of the key exchange over `conn`.
 ///
 /// # Errors
-/// Where a message was out of order, the host signature did not verify, or
-/// the keys could not be derived.
+/// Where a message was out of order, the server's ephemeral key gave no
+/// secret to agree on, which aborts the exchange, the host signature did
+/// not verify, or the keys could not be derived.
 pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
     let i_c = kexinit();
     conn.send(&i_c)?;
@@ -142,10 +180,7 @@ pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
     let q_s = reader.string()?.to_vec();
     let signature = reader.string()?.to_vec();
 
-    let peer = <[u8; 32]>::try_from(q_s.as_slice())
-        .map_err(|_| NetError::new("a server ephemeral key that is not 32 bytes"))?;
-    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
-    let k_mpint = shared_mpint(shared.as_bytes());
+    let k_mpint = agree(&secret, &q_s, "server").map_err(|refusal| abort(conn, refusal))?;
     let hash = exchange_hash(&HashParts {
         v_c,
         v_s,
@@ -172,7 +207,9 @@ pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
 /// `host`.
 ///
 /// # Errors
-/// Where a message was out of order or the keys could not be derived.
+/// Where a message was out of order, the client's ephemeral key gave no
+/// secret to agree on, which aborts the exchange, or the keys could not be
+/// derived.
 pub fn server(conn: &mut Conn, host: &SigningKey, v_c: &str, v_s: &str) -> Result<Exchanged> {
     let i_s = kexinit();
     conn.send(&i_s)?;
@@ -182,10 +219,7 @@ pub fn server(conn: &mut Conn, host: &SigningKey, v_c: &str, v_s: &str) -> Resul
     let q_c = Cursor::new(&init[1..]).string()?.to_vec();
 
     let (secret, q_s) = ephemeral();
-    let peer = <[u8; 32]>::try_from(q_c.as_slice())
-        .map_err(|_| NetError::new("a client ephemeral key that is not 32 bytes"))?;
-    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
-    let k_mpint = shared_mpint(shared.as_bytes());
+    let k_mpint = agree(&secret, &q_c, "client").map_err(|refusal| abort(conn, refusal))?;
     let k_s = PublicKey::ed25519(&host.verifying_key()).blob().to_vec();
     let hash = exchange_hash(&HashParts {
         v_c,
@@ -236,6 +270,26 @@ pub fn fresh_ed25519() -> SigningKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packet::tests::pair;
+
+    /// Public keys of small order, as the `u`-coordinates libsodium refuses:
+    /// zero, of order four; one of order eight; and p - 1, of order two. Each
+    /// makes the shared secret all zeros, whatever the other end's secret.
+    const SMALL_ORDER: [&str; 3] = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ];
+
+    /// The words a peer was told when the other end aborted: the
+    /// `SSH_MSG_DISCONNECT` it reads after the messages `before` it.
+    fn told(far: &mut Conn, before: &[(u8, &str)]) -> String {
+        for &(number, what) in before {
+            far.expect(number, what)
+                .expect("the message before the abort");
+        }
+        far.recv().expect_err("a disconnect").message
+    }
 
     #[test]
     fn the_offer_lists_one_name_on_every_axis() {
@@ -263,13 +317,71 @@ mod tests {
     fn the_shared_secret_encodes_the_same_mpint_on_both_sides() {
         let (client_secret, client_public) = ephemeral();
         let (server_secret, server_public) = ephemeral();
-        let at_client = client_secret.diffie_hellman(&x25519_dalek::PublicKey::from(server_public));
-        let at_server = server_secret.diffie_hellman(&x25519_dalek::PublicKey::from(client_public));
-        assert_eq!(at_client.as_bytes(), at_server.as_bytes());
-        assert_eq!(
-            shared_mpint(at_client.as_bytes()),
-            shared_mpint(at_server.as_bytes())
-        );
+        let at_client = agree(&client_secret, &server_public, "server").expect("contributory");
+        let at_server = agree(&server_secret, &client_public, "client").expect("contributory");
+        assert_eq!(at_client, at_server);
+    }
+
+    #[test]
+    fn a_client_aborts_where_the_server_key_is_of_small_order() {
+        let host = fresh_ed25519();
+        let k_s = PublicKey::ed25519(&host.verifying_key()).blob().to_vec();
+        for point in SMALL_ORDER {
+            let q_s = codec::hex::decode(point).expect("a point");
+            let (mut near, mut far) = pair();
+            let mut reply = Vec::new();
+            reply
+                .byte(KEX_ECDH_REPLY)
+                .string(&k_s)
+                .string(&q_s)
+                .string(b"");
+            far.send(&kexinit()).expect("the server's offer");
+            far.send(&reply).expect("the server's reply");
+
+            let Err(refusal) = client(&mut near, IDENTIFICATION, "SSH-2.0-far") else {
+                panic!("the client agreed on {point}");
+            };
+            assert!(
+                refusal
+                    .message
+                    .contains("a server ephemeral key of small order"),
+                "{point}: {}",
+                refusal.message
+            );
+            let before = [(KEXINIT, "the offer"), (KEX_ECDH_INIT, "the ephemeral key")];
+            let said = told(&mut far, &before);
+            assert!(said.contains("reason 3"), "{point}: {said}");
+            assert!(said.contains("all zeros"), "{point}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_server_aborts_where_the_client_key_is_of_small_order_and_replies_nothing() {
+        let host = fresh_ed25519();
+        for point in SMALL_ORDER {
+            let q_c = codec::hex::decode(point).expect("a point");
+            let (mut near, mut far) = pair();
+            let mut init = Vec::new();
+            init.byte(KEX_ECDH_INIT).string(&q_c);
+            far.send(&kexinit()).expect("the client's offer");
+            far.send(&init).expect("the client's ephemeral key");
+
+            let Err(refusal) = server(&mut near, &host, "SSH-2.0-far", IDENTIFICATION) else {
+                panic!("the server agreed on {point}");
+            };
+            assert!(
+                refusal
+                    .message
+                    .contains("a client ephemeral key of small order"),
+                "{point}: {}",
+                refusal.message
+            );
+            // The offer, then the abort: no reply, so no signature over a
+            // secret anyone knows.
+            let said = told(&mut far, &[(KEXINIT, "the offer")]);
+            assert!(said.contains("reason 3"), "{point}: {said}");
+            assert!(said.contains("all zeros"), "{point}: {said}");
+        }
     }
 
     #[test]

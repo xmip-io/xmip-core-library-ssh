@@ -118,7 +118,7 @@ impl<'conn> Channel<'conn> {
         conn.send(&open)?;
 
         let confirmation = conn.expect(CHANNEL_OPEN_CONFIRMATION, "the channel confirmation")?;
-        let mut reader = Cursor::new(&confirmation[1..]);
+        let mut reader = Cursor::new(confirmation.get(1..).unwrap_or_default());
         let _local = reader.u32_be()?;
         let remote_id = reader.u32_be()?;
         let window = Window::new(reader.u32_be()?, reader.u32_be()?);
@@ -143,7 +143,7 @@ impl<'conn> Channel<'conn> {
     /// Where the open was not a session or the request not `subsystem`.
     pub fn accept(conn: &'conn mut Conn, subsystem: &str) -> Result<Self> {
         let open = conn.expect(CHANNEL_OPEN, "a channel open")?;
-        let mut reader = Cursor::new(&open[1..]);
+        let mut reader = Cursor::new(open.get(1..).unwrap_or_default());
         if reader.string()? != b"session" {
             return Err(NetError::new("a channel open that was not for a session"));
         }
@@ -168,7 +168,7 @@ impl<'conn> Channel<'conn> {
     fn subsystem_asked(&mut self, subsystem: &str) -> Result<()> {
         for _ in 0..MOST_REQUESTS {
             let request = self.conn.expect(CHANNEL_REQUEST, "a channel request")?;
-            let mut reader = Cursor::new(&request[1..]);
+            let mut reader = Cursor::new(request.get(1..).unwrap_or_default());
             let _recipient = reader.u32_be()?;
             let kind = reader.string()?;
             let want_reply = reader.boolean()?;

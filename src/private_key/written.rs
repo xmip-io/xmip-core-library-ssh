@@ -18,6 +18,11 @@ impl PrivateKey {
     /// Where `key_type` is none of the three, or RSA draws no key: a
     /// test's own mistake.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "a test's own mistake, under # Panics: never in a production build"
+    )]
     pub fn drawn(key_type: &str) -> Self {
         match key_type {
             ED25519 => Self::ed25519(ed25519_dalek::SigningKey::from_bytes(
@@ -59,8 +64,12 @@ impl PrivateKey {
         self.private_section(&mut private);
         private.string(b"");
         // Padded to the cipher's block, eight for none: 1, 2, 3 and on.
-        let padding = (8 - private.len() % 8) % 8;
-        private.extend((1..=8u8).take(padding));
+        for pad in 1..=8u8 {
+            if private.len() % 8 == 0 {
+                break;
+            }
+            private.push(pad);
+        }
         let mut whole = MAGIC.to_vec();
         whole.string(cipher.as_bytes()).string(b"none").string(b"");
         whole.extend(1u32.to_be_bytes());
@@ -75,6 +84,12 @@ impl PrivateKey {
     /// type, then Ed25519's public key, the seed and the public key again;
     /// ECDSA's curve, point and scalar; RSA's `n`, `e`, `d`, CRT
     /// coefficient, `p` and `q`.
+    #[expect(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "an RSA key of two primes has both and their coefficient, under `written`'s \
+                  # Panics"
+    )]
     fn private_section(&self, out: &mut Vec<u8>) {
         match &self.signing {
             Signing::Ed25519(key) => {
@@ -102,8 +117,11 @@ impl PrivateKey {
                     .crt_coefficient()
                     .expect("a key of two primes should have its coefficient");
                 let primes = key.primes();
+                let (Some(first), Some(second)) = (primes.first(), primes.get(1)) else {
+                    panic!("a key of two primes should have both");
+                };
                 out.mpint(&key.n_bytes()).mpint(&key.e_bytes());
-                for integer in [key.d(), &coefficient, &*primes[0], &*primes[1]] {
+                for integer in [key.d(), &coefficient, &**first, &**second] {
                     out.mpint(&integer.to_be_bytes_trimmed_vartime());
                 }
             }

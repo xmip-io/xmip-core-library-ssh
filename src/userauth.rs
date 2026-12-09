@@ -155,7 +155,7 @@ pub fn request_service(conn: &mut Conn) -> Result<()> {
     request.byte(SERVICE_REQUEST).string(USERAUTH.as_bytes());
     conn.send(&request)?;
     let accept = conn.expect(SERVICE_ACCEPT, "the userauth service")?;
-    if Cursor::new(&accept[1..]).string()? == USERAUTH.as_bytes() {
+    if Cursor::new(accept.get(1..).unwrap_or_default()).string()? == USERAUTH.as_bytes() {
         Ok(())
     } else {
         Err(NetError::new("the server accepted another service"))
@@ -263,7 +263,7 @@ pub fn serve(
     check: &dyn Fn(&Offer<'_>) -> bool,
 ) -> Result<Authenticated> {
     let request = conn.expect(SERVICE_REQUEST, "a service request")?;
-    if Cursor::new(&request[1..]).string()? != USERAUTH.as_bytes() {
+    if Cursor::new(request.get(1..).unwrap_or_default()).string()? != USERAUTH.as_bytes() {
         return Err(NetError::new("a service request that was not for userauth"));
     }
     let mut accept = Vec::new();
@@ -295,7 +295,7 @@ fn admit(
     session_id: &[u8],
     check: &dyn Fn(&Offer<'_>) -> bool,
 ) -> Result<Option<Authenticated>> {
-    let mut reader = Cursor::new(&message[1..]);
+    let mut reader = Cursor::new(message.get(1..).unwrap_or_default());
     let user = reader.text()?;
     let service = reader.text()?;
     let method = reader.text()?;

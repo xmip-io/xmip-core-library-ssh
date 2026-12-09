@@ -256,17 +256,25 @@ pub(crate) fn padded<const WIDTH: usize>(integer: &[u8]) -> Option<[u8; WIDTH]> 
     Some(fixed)
 }
 
+#[expect(
+    clippy::map_err_ignore,
+    reason = "ed25519's SignatureError says nothing more than the refusal does"
+)]
 fn ed25519(reader: &mut Cursor<'_>) -> Result<Material, NetError> {
-    let bytes: &[u8; 32] = reader
+    let bytes = reader
         .string()
         .map_err(malformed(KEY_BLOB))?
-        .try_into()
-        .map_err(|_| NetError::new("an Ed25519 key is thirty-two bytes"))?;
+        .as_array::<32>()
+        .ok_or_else(|| NetError::new("an Ed25519 key is thirty-two bytes"))?;
     ed25519_dalek::VerifyingKey::from_bytes(bytes)
         .map(Material::Ed25519)
         .map_err(|_| NetError::new("the Ed25519 key is not a point on the curve"))
 }
 
+#[expect(
+    clippy::map_err_ignore,
+    reason = "p256's Error is opaque and says nothing more than the refusal does"
+)]
 fn p256_point(reader: &mut Cursor<'_>) -> Result<Material, NetError> {
     let curve = reader.text().map_err(malformed(KEY_BLOB))?;
     if curve != NISTP256 {
@@ -279,6 +287,11 @@ fn p256_point(reader: &mut Cursor<'_>) -> Result<Material, NetError> {
         .map_err(|_| NetError::new("the ECDSA key is not a point on nistp256"))
 }
 
+#[expect(
+    clippy::map_err_ignore,
+    reason = "which of rsa's checks refused the key says nothing a peer's key is refused for \
+              beyond the refusal"
+)]
 fn rsa_key(reader: &mut Cursor<'_>) -> Result<Material, NetError> {
     let (exponent, modulus) = (
         reader.mpint().map_err(malformed(KEY_BLOB))?,

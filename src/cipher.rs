@@ -72,6 +72,10 @@ impl Cipher for Plain {
 }
 
 impl AesCtrHmac {
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the cipher's InvalidLength says nothing more than the refusal does"
+    )]
     fn new(key: &[u8], iv: &[u8], integrity: &[u8]) -> Result<Self> {
         let cipher = Aes256Ctr::new_from_slices(key, iv)
             .map_err(|_| NetError::new("an AES-256 key or IV of the wrong length"))?;
@@ -108,10 +112,15 @@ impl Cipher for AesCtrHmac {
         let [a, b, c, d, ..] = first;
         let packet_length = checked_length([a, b, c, d])?;
         // At least twelve, so the packet is at least the first block whole.
-        let mut packet = Vec::with_capacity(4 + packet_length);
+        let whole = packet_length
+            .checked_add(4)
+            .ok_or_else(|| NetError::new("a binary packet longer than memory"))?;
+        let mut packet = Vec::with_capacity(whole);
         packet.extend_from_slice(&first);
-        packet.resize(4 + packet_length, 0);
-        let (_, rest) = packet.split_at_mut(first.len());
+        packet.resize(whole, 0);
+        let rest = packet
+            .get_mut(first.len()..)
+            .ok_or_else(|| NetError::new("a binary packet shorter than its first block"))?;
         read_exact(reader, rest)?;
         self.cipher.apply_keystream(rest);
         let mut tag = [0u8; 32];
@@ -194,30 +203,42 @@ fn derive(k: &[u8], h: &[u8], letter: u8, session_id: &[u8], need: usize) -> Vec
 /// a multiple of `block` with at least four bytes of padding (RFC 4253
 /// section 6).
 fn frame(payload: &[u8], block: usize) -> Result<Vec<u8>> {
-    let base = 5 + payload.len();
-    let mut padding = block - (base % block);
-    if padding < 4 {
-        padding += block;
-    }
-    let packet_length = 1 + payload.len() + padding;
-    let length = u32::try_from(packet_length).map_err(|_| {
+    let too_long = || {
         NetError::new(format!(
             "a payload of {} bytes is longer than a binary packet's length holds",
             payload.len()
         ))
-    })?;
+    };
+    // The length, the padding length and the payload, then the least
+    // padding of four bytes or more that ends the packet on a block.
+    let base = payload.len().checked_add(5).ok_or_else(too_long)?;
+    let whole = base
+        .checked_add(4)
+        .and_then(|least| least.checked_next_multiple_of(block))
+        .ok_or_else(too_long)?;
+    let padding = whole.checked_sub(base).ok_or_else(too_long)?;
+    let packet_length = whole.checked_sub(4).ok_or_else(too_long)?;
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+    )]
+    let length = u32::try_from(packet_length).map_err(|_| too_long())?;
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+    )]
     let padding_length = u8::try_from(padding).map_err(|_| {
         NetError::new(format!(
             "{padding} bytes of padding are more than a byte holds"
         ))
     })?;
-    let mut out = Vec::with_capacity(4 + packet_length);
+    let mut out = Vec::with_capacity(whole);
     out.extend_from_slice(&length.to_be_bytes());
     out.push(padding_length);
     out.extend_from_slice(payload);
     let start = out.len();
-    out.resize(start + padding, 0);
-    codec::random::fill(&mut out[start..]);
+    out.resize(whole, 0);
+    codec::random::fill(out.get_mut(start..).ok_or_else(too_long)?);
     Ok(out)
 }
 
@@ -232,8 +253,9 @@ fn unframe(mut packet: Vec<u8>, header: usize) -> Result<Vec<u8>> {
         .len()
         .checked_sub(usize::from(padding))
         .ok_or_else(|| NetError::new("a packet whose padding is longer than the packet"))?;
-    let start = header + 1;
-    packet.truncate(start + length);
+    let longer = || NetError::new("a packet longer than memory");
+    let start = header.checked_add(1).ok_or_else(longer)?;
+    packet.truncate(start.checked_add(length).ok_or_else(longer)?);
     packet.drain(..start);
     Ok(packet)
 }

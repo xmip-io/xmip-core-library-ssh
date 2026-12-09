@@ -45,26 +45,36 @@ impl<'a> SshRead<'a> for Cursor<'a> {
         Ok(self.byte()? != 0)
     }
 
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+    )]
     fn string(&mut self) -> Result<&'a [u8]> {
         let length = usize::try_from(self.u32_be()?)
             .map_err(|_| CodecError::new("an SSH string longer than memory"))?;
         self.take(length)
     }
 
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "where the bytes stop being UTF-8 says nothing the refusal needs"
+    )]
     fn text(&mut self) -> Result<&'a str> {
-        core::str::from_utf8(self.string()?)
+        str::from_utf8(self.string()?)
             .map_err(|_| CodecError::new("an SSH string that should be text is not UTF-8"))
     }
 
     fn mpint(&mut self) -> Result<&'a [u8]> {
-        let value = self.string()?;
+        let mut value = self.string()?;
         if value.first().is_some_and(|first| first & 0x80 != 0) {
             return Err(CodecError::new(
                 "an SSH mpint holds a negative integer where a positive one belongs",
             ));
         }
-        let zeros = value.iter().take_while(|byte| **byte == 0).count();
-        Ok(&value[zeros..])
+        while let [0, rest @ ..] = value {
+            value = rest;
+        }
+        Ok(value)
     }
 
     fn name_list(&mut self) -> Result<Vec<&'a str>> {

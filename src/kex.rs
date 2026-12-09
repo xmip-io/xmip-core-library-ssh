@@ -130,9 +130,10 @@ fn shared_mpint(shared: &[u8]) -> Vec<u8> {
 /// anyone (RFC 8731 section 3, RFC 7748 section 6.1). Until 2026-12-09 both
 /// ends took the secret whatever it was (open problem 379).
 fn agree(secret: &StaticSecret, peer: &[u8], whose: &str) -> Result<Vec<u8>> {
-    let peer = <[u8; 32]>::try_from(peer)
-        .map_err(|_| NetError::new(format!("a {whose} ephemeral key that is not 32 bytes")))?;
-    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+    let peer = peer
+        .as_array::<32>()
+        .ok_or_else(|| NetError::new(format!("a {whose} ephemeral key that is not 32 bytes")))?;
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(*peer));
     if !shared.was_contributory() {
         return Err(NetError::new(format!(
             "a {whose} ephemeral key of small order, which makes the shared secret all zeros \
@@ -173,7 +174,7 @@ pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
     conn.send(&init)?;
 
     let reply = conn.expect(KEX_ECDH_REPLY, "the server's key-exchange reply")?;
-    let mut reader = Cursor::new(&reply[1..]);
+    let mut reader = Cursor::new(reply.get(1..).unwrap_or_default());
     let k_s = reader.string()?;
     let q_s = reader.string()?;
     let signature = reader.string()?;
@@ -214,7 +215,7 @@ pub fn server(conn: &mut Conn, host: &SigningKey, v_c: &str, v_s: &str) -> Resul
     let i_c = conn.expect(KEXINIT, "the client's key-exchange offer")?;
 
     let init = conn.expect(KEX_ECDH_INIT, "the client's ephemeral key")?;
-    let q_c = Cursor::new(&init[1..]).string()?;
+    let q_c = Cursor::new(init.get(1..).unwrap_or_default()).string()?;
 
     let (secret, q_s) = ephemeral();
     let k_mpint = agree(&secret, q_c, "client").map_err(|refusal| abort(conn, refusal))?;

@@ -141,20 +141,21 @@ impl Conn {
         loop {
             let payload = self.rx.open(self.rx_seq, &mut self.reader)?;
             self.rx_seq = self.rx_seq.wrapping_add(1);
-            match payload.first().copied() {
-                Some(IGNORE | DEBUG | USERAUTH_BANNER) => {}
-                Some(GLOBAL_REQUEST) => self.turn_down(&payload)?,
-                Some(DISCONNECT) => return Err(disconnected(&payload)),
-                Some(UNIMPLEMENTED) => return Err(unimplemented(&payload)),
+            match payload.split_first() {
+                Some((&(IGNORE | DEBUG | USERAUTH_BANNER), _)) => {}
+                Some((&GLOBAL_REQUEST, request)) => self.turn_down(request)?,
+                Some((&DISCONNECT, body)) => return Err(disconnected(body)),
+                Some((&UNIMPLEMENTED, body)) => return Err(unimplemented(body)),
                 _ => return Ok(payload),
             }
         }
     }
 
-    /// Turn the global request `payload` down, answering it where it asks
-    /// for an answer: this end grants none.
-    fn turn_down(&mut self, payload: &[u8]) -> Result<()> {
-        let mut reader = Cursor::new(&payload[1..]);
+    /// Turn the global request down, `request` what follows its message
+    /// number, answering it where it asks for an answer: this end grants
+    /// none.
+    fn turn_down(&mut self, request: &[u8]) -> Result<()> {
+        let mut reader = Cursor::new(request);
         let _name = reader.string()?;
         if reader.boolean()? {
             self.send(&[REQUEST_FAILURE])?;
@@ -208,11 +209,11 @@ impl Conn {
     }
 }
 
-/// Why the peer disconnected, from its `SSH_MSG_DISCONNECT`: its reason
-/// code and its own words, at most [`QUOTED`] of them, nothing that is not
-/// printable.
-fn disconnected(payload: &[u8]) -> NetError {
-    let mut reader = Cursor::new(&payload[1..]);
+/// Why the peer disconnected, from its `SSH_MSG_DISCONNECT`, `body` what
+/// follows the message number: its reason code and its own words, at most
+/// [`QUOTED`] of them, nothing that is not printable.
+fn disconnected(body: &[u8]) -> NetError {
+    let mut reader = Cursor::new(body);
     let reason = reader.u32_be().unwrap_or_default();
     let said = reader.string().unwrap_or_default();
     let words: String = String::from_utf8_lossy(said)
@@ -225,10 +226,11 @@ fn disconnected(payload: &[u8]) -> NetError {
     ))
 }
 
-/// What the peer's `SSH_MSG_UNIMPLEMENTED` says: the sequence number of the
-/// message it did not implement, whose answer will never come.
-fn unimplemented(payload: &[u8]) -> NetError {
-    let sequence = Cursor::new(&payload[1..]).u32_be().unwrap_or_default();
+/// What the peer's `SSH_MSG_UNIMPLEMENTED` says, `body` what follows the
+/// message number: the sequence number of the message it did not
+/// implement, whose answer will never come.
+fn unimplemented(body: &[u8]) -> NetError {
+    let sequence = Cursor::new(body).u32_be().unwrap_or_default();
     NetError::new(format!(
         "the peer did not implement the message this end sent as packet {sequence}"
     ))

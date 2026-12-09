@@ -48,10 +48,11 @@ fn the_offer_is_the_signature_algorithm_then_the_key_blob() {
 #[test]
 fn a_key_it_cannot_read_is_refused_in_words_that_never_say_it() {
     let key = PrivateKey::drawn(ED25519);
+    // A refusal's words are its message, which it is shown by.
     let refusal = |pem: &str| {
         PrivateKey::read(pem)
             .expect_err("it should be refused")
-            .to_string()
+            .message
     };
 
     let encrypted = refusal(&key.written_as("aes256-ctr", (7, 7)));

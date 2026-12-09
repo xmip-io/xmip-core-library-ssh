@@ -18,10 +18,10 @@ use net::NetError;
 use crate::Result;
 
 /// The window this end grants: `OpenSSH`'s own for a session, 2 MiB.
-pub const WINDOW: u32 = 2 * 1024 * 1024;
+pub(crate) const WINDOW: u32 = 2 * 1024 * 1024;
 
 /// The most one data message carries, either way: `OpenSSH`'s own.
-pub const MAX_CHANNEL_PACKET: u32 = 32_768;
+pub(crate) const MAX_CHANNEL_PACKET: u32 = 32_768;
 
 /// One channel's two windows.
 #[derive(Debug)]
@@ -52,16 +52,15 @@ impl Window {
     /// # Errors
     /// Where it sent past what it was granted.
     pub(crate) fn received(&mut self, length: usize) -> Result<()> {
-        let within = u32::try_from(length)
+        self.granted = u32::try_from(length)
             .ok()
-            .filter(|length| *length <= self.granted)
+            .and_then(|length| self.granted.checked_sub(length))
             .ok_or_else(|| {
                 NetError::new(format!(
                     "a peer that sent {length} bytes on a channel granted {} more",
                     self.granted
                 ))
             })?;
-        self.granted -= within;
         Ok(())
     }
 
@@ -95,10 +94,13 @@ impl Window {
         wanted.min(self.most).min(self.allowed as usize)
     }
 
-    /// `length` bytes sent, taken down from what this end may send.
+    /// `length` bytes sent, taken down from what this end may send: none
+    /// left where it is more.
     pub(crate) fn sent(&mut self, length: usize) {
-        let length = u32::try_from(length).unwrap_or(u32::MAX);
-        self.allowed = self.allowed.saturating_sub(length);
+        self.allowed = u32::try_from(length)
+            .ok()
+            .and_then(|length| self.allowed.checked_sub(length))
+            .unwrap_or(0);
     }
 }
 

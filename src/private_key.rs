@@ -53,6 +53,10 @@ impl PrivateKey {
     /// unencrypted key of the three types in that form, its two check words
     /// differ — a key opened under the wrong passphrase — or the public key
     /// beside it is not its own.
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the words never repeat the key, so the reader's error on the armor is left out"
+    )]
     pub fn read(pem: &str) -> Result<Self, NetError> {
         let mut bytes = codec::pem::decode(LABEL, pem)
             .map_err(|_| refused("its armor is not base64"))?
@@ -229,6 +233,10 @@ fn ed25519(private: &mut Cursor<'_>) -> Result<PrivateKey, NetError> {
 }
 
 /// An ECDSA key's private section: the curve, its point, then its scalar.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "p256's Error is opaque and says nothing more than the refusal does"
+)]
 fn p256(private: &mut Cursor<'_>) -> Result<PrivateKey, NetError> {
     let curve = private.text().map_err(malformed)?;
     if curve != "nistp256" {
@@ -251,6 +259,10 @@ fn p256(private: &mut Cursor<'_>) -> Result<PrivateKey, NetError> {
 /// An RSA key's private section: `n`, `e`, `d`, the CRT coefficient, then
 /// the primes `p` and `q`, each an integer; the coefficient is derived
 /// again rather than taken.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "the words never say more of the key than that its integers are not one key"
+)]
 fn rsa(private: &mut Cursor<'_>) -> Result<PrivateKey, NetError> {
     let mut integers = [&[][..]; 6];
     for integer in &mut integers {

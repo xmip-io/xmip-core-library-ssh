@@ -155,7 +155,7 @@ pub fn request_service(conn: &mut Conn) -> Result<()> {
     request.byte(SERVICE_REQUEST).string(USERAUTH.as_bytes());
     conn.send(&request)?;
     let accept = conn.expect(SERVICE_ACCEPT, "the userauth service")?;
-    if Cursor::new(&accept[1..]).string()? == USERAUTH.as_bytes() {
+    if Cursor::new(accept.get(1..).unwrap_or_default()).string()? == USERAUTH.as_bytes() {
         Ok(())
     } else {
         Err(NetError::new("the server accepted another service"))
@@ -263,7 +263,7 @@ pub fn serve(
     check: &dyn Fn(&Offer<'_>) -> bool,
 ) -> Result<Authenticated> {
     let request = conn.expect(SERVICE_REQUEST, "a service request")?;
-    if Cursor::new(&request[1..]).string()? != USERAUTH.as_bytes() {
+    if Cursor::new(request.get(1..).unwrap_or_default()).string()? != USERAUTH.as_bytes() {
         return Err(NetError::new("a service request that was not for userauth"));
     }
     let mut accept = Vec::new();
@@ -295,8 +295,8 @@ fn admit(
     session_id: &[u8],
     check: &dyn Fn(&Offer<'_>) -> bool,
 ) -> Result<Option<Authenticated>> {
-    let mut reader = Cursor::new(&message[1..]);
-    let user = reader.text()?.to_string();
+    let mut reader = Cursor::new(message.get(1..).unwrap_or_default());
+    let user = reader.text()?;
     let service = reader.text()?;
     let method = reader.text()?;
     match method {
@@ -306,14 +306,11 @@ fn admit(
                 return Ok(None);
             }
             let secret = reader.text()?;
-            if !check(&Offer::Password(Offered {
-                user: &user,
-                secret,
-            })) {
+            if !check(&Offer::Password(Offered { user, secret })) {
                 return Ok(None);
             }
             Ok(Some(Authenticated {
-                user,
+                user: user.to_owned(),
                 fingerprint: None,
                 signature: None,
                 signed: None,
@@ -327,7 +324,7 @@ fn admit(
             let blob = reader.string()?;
             let signature = reader.string()?;
             let key = PublicKey::parse(blob)?;
-            let signed = signed_data(session_id, &user, algorithm, blob);
+            let signed = signed_data(session_id, user, algorithm, blob);
             if service != CONNECTION {
                 return Err(NetError::new(format!(
                     "a request to authenticate for '{service}', not {CONNECTION}"
@@ -336,14 +333,11 @@ fn admit(
             key.verify(&signed, signature)?;
             // The signature proves the client holds the key; whether the
             // key is the user's is the check's to say.
-            if !check(&Offer::Key(OfferedKey {
-                user: &user,
-                key: blob,
-            })) {
+            if !check(&Offer::Key(OfferedKey { user, key: blob })) {
                 return Ok(None);
             }
             Ok(Some(Authenticated {
-                user,
+                user: user.to_owned(),
                 fingerprint: Some(key.fingerprint()),
                 signature: Some(signature.to_vec()),
                 signed: Some(signed),
@@ -366,7 +360,7 @@ mod tests {
         let session = [0x5au8; 32];
         let data = signed_data(&session, "xmip", ED25519, public.blob());
 
-        let read = SignedData::read(&data).expect("the shape of section 7");
+        let read = SignedData::read(&data).expect("it should have the shape of section 7");
 
         assert_eq!(read.session_id, session);
         assert_eq!(read.user, "xmip");
@@ -402,8 +396,8 @@ mod tests {
 
         let check = only_key("xmip", public.blob());
         let who = admit(&request("xmip"), &session, &*check)
-            .expect("verified")
-            .expect("admitted");
+            .expect("it should be verified")
+            .expect("it should be admitted");
         assert_eq!(who.fingerprint, Some(public.fingerprint()));
         assert!(
             admit(&request("xmip"), &[0u8; 32], &*check).is_err(),
@@ -444,7 +438,7 @@ mod tests {
             (only_key("orders", b"another key".to_vec()), "another key"),
             (only("orders", "pencil"), "a check of passwords alone"),
         ] {
-            let turned = admit(&request, &session, &*check).expect("verified");
+            let turned = admit(&request, &session, &*check).expect("it should be verified");
             assert!(turned.is_none(), "{why}");
         }
     }
@@ -465,8 +459,8 @@ mod tests {
     fn a_password_the_check_admits_names_the_user_and_keeps_no_key() {
         let check = only("party", "pencil");
         let who = admit(&password_request("party", "pencil"), &[0u8; 32], &*check)
-            .expect("read")
-            .expect("admitted");
+            .expect("the read should succeed")
+            .expect("it should be admitted");
         assert_eq!(who.user, "party");
         assert!(who.fingerprint.is_none());
     }
@@ -476,11 +470,11 @@ mod tests {
         let check = only("party", "pencil");
         for (user, secret) in [("party", "pen"), ("mallory", "pencil")] {
             let turned = admit(&password_request(user, secret), &[0u8; 32], &*check);
-            assert!(turned.expect("read").is_none(), "{user}");
+            assert!(turned.expect("the read should succeed").is_none(), "{user}");
         }
         let anyone = admit(&password_request("party", "pencil"), &[0u8; 32], &*nobody());
         assert!(
-            anyone.expect("read").is_none(),
+            anyone.expect("the read should succeed").is_none(),
             "a check that admits no one"
         );
     }

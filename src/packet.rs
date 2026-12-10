@@ -60,6 +60,17 @@ pub struct Conn {
     rx_seq: u32,
 }
 
+/// Not the ciphers, which hold the session's keys.
+impl core::fmt::Debug for Conn {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Conn")
+            .field("peer", &self.writer.peer_addr().ok())
+            .field("tx_seq", &self.tx_seq)
+            .field("rx_seq", &self.rx_seq)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Conn {
     /// A connection over `stream`, in the clear until [`Conn::rekey`].
     ///
@@ -130,20 +141,21 @@ impl Conn {
         loop {
             let payload = self.rx.open(self.rx_seq, &mut self.reader)?;
             self.rx_seq = self.rx_seq.wrapping_add(1);
-            match payload.first().copied() {
-                Some(IGNORE | DEBUG | USERAUTH_BANNER) => {}
-                Some(GLOBAL_REQUEST) => self.turn_down(&payload)?,
-                Some(DISCONNECT) => return Err(disconnected(&payload)),
-                Some(UNIMPLEMENTED) => return Err(unimplemented(&payload)),
+            match payload.split_first() {
+                Some((&(IGNORE | DEBUG | USERAUTH_BANNER), _)) => {}
+                Some((&GLOBAL_REQUEST, request)) => self.turn_down(request)?,
+                Some((&DISCONNECT, body)) => return Err(disconnected(body)),
+                Some((&UNIMPLEMENTED, body)) => return Err(unimplemented(body)),
                 _ => return Ok(payload),
             }
         }
     }
 
-    /// Turn the global request `payload` down, answering it where it asks
-    /// for an answer: this end grants none.
-    fn turn_down(&mut self, payload: &[u8]) -> Result<()> {
-        let mut reader = Cursor::new(&payload[1..]);
+    /// Turn the global request down, `request` what follows its message
+    /// number, answering it where it asks for an answer: this end grants
+    /// none.
+    fn turn_down(&mut self, request: &[u8]) -> Result<()> {
+        let mut reader = Cursor::new(request);
         let _name = reader.string()?;
         if reader.boolean()? {
             self.send(&[REQUEST_FAILURE])?;
@@ -197,11 +209,11 @@ impl Conn {
     }
 }
 
-/// Why the peer disconnected, from its `SSH_MSG_DISCONNECT`: its reason
-/// code and its own words, at most [`QUOTED`] of them, nothing that is not
-/// printable.
-fn disconnected(payload: &[u8]) -> NetError {
-    let mut reader = Cursor::new(&payload[1..]);
+/// Why the peer disconnected, from its `SSH_MSG_DISCONNECT`, `body` what
+/// follows the message number: its reason code and its own words, at most
+/// [`QUOTED`] of them, nothing that is not printable.
+fn disconnected(body: &[u8]) -> NetError {
+    let mut reader = Cursor::new(body);
     let reason = reader.u32_be().unwrap_or_default();
     let said = reader.string().unwrap_or_default();
     let words: String = String::from_utf8_lossy(said)
@@ -214,10 +226,11 @@ fn disconnected(payload: &[u8]) -> NetError {
     ))
 }
 
-/// What the peer's `SSH_MSG_UNIMPLEMENTED` says: the sequence number of the
-/// message it did not implement, whose answer will never come.
-fn unimplemented(payload: &[u8]) -> NetError {
-    let sequence = Cursor::new(&payload[1..]).u32_be().unwrap_or_default();
+/// What the peer's `SSH_MSG_UNIMPLEMENTED` says, `body` what follows the
+/// message number: the sequence number of the message it did not
+/// implement, whose answer will never come.
+fn unimplemented(body: &[u8]) -> NetError {
+    let sequence = Cursor::new(body).u32_be().unwrap_or_default();
     NetError::new(format!(
         "the peer did not implement the message this end sent as packet {sequence}"
     ))
@@ -230,16 +243,24 @@ pub(crate) mod tests {
     /// Two connections in the clear, one each end of a loopback socket,
     /// each read waiting at most five seconds.
     pub(crate) fn pair() -> (Conn, Conn) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
-        let near =
-            TcpStream::connect(listener.local_addr().expect("an address")).expect("connected");
-        let (far, _) = listener.accept().expect("accepted");
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("a local port should bind");
+        let near = TcpStream::connect(
+            listener
+                .local_addr()
+                .expect("the listener should have an address"),
+        )
+        .expect("it should connect");
+        let (far, _) = listener.accept().expect("a connection should be accepted");
         for socket in [&near, &far] {
             socket
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .expect("a timeout");
+                .expect("a timeout should be set");
         }
-        (Conn::new(near).expect("near"), Conn::new(far).expect("far"))
+        (
+            Conn::new(near).expect("the near end should not panic"),
+            Conn::new(far).expect("the far end should not panic"),
+        )
     }
 
     fn global_request(name: &str, want_reply: bool) -> Vec<u8> {
@@ -274,17 +295,23 @@ pub(crate) mod tests {
             global_request("hostkeys-00@openssh.com", false),
             global_request("keepalive@openssh.com", true),
         ] {
-            far.send(&message).expect("sent");
+            far.send(&message).expect("it should be sent");
         }
-        far.send(&[42, 1, 2]).expect("sent");
+        far.send(&[42, 1, 2]).expect("it should be sent");
 
-        assert_eq!(near.recv().expect("the message waited for"), [42, 1, 2]);
+        assert_eq!(
+            near.recv().expect("the message waited for should arrive"),
+            [42, 1, 2]
+        );
         // One answer, to the one request that asked for an answer.
-        far.send(&[43]).expect("sent");
-        assert_eq!(far.recv().expect("answered"), [REQUEST_FAILURE]);
-        near.send(&[44]).expect("sent");
-        assert_eq!(far.recv().expect("nothing between"), [44]);
-        assert_eq!(near.recv().expect("next"), [43]);
+        far.send(&[43]).expect("it should be sent");
+        assert_eq!(
+            far.recv().expect("it should be answered"),
+            [REQUEST_FAILURE]
+        );
+        near.send(&[44]).expect("it should be sent");
+        assert_eq!(far.recv().expect("nothing between should read"), [44]);
+        assert_eq!(near.recv().expect("the next should read"), [43]);
     }
 
     #[test]
@@ -296,15 +323,21 @@ pub(crate) mod tests {
             .u32_be(11)
             .string(b"bye\r\n\x07now")
             .string(b"");
-        far.send(&disconnect).expect("sent");
-        let said = near.recv().expect_err("disconnected").message;
+        far.send(&disconnect).expect("it should be sent");
+        let said = near
+            .recv()
+            .expect_err("a disconnected peer should end it")
+            .message;
         assert!(said.contains("reason 11"), "{said}");
         assert!(said.contains("\"byenow\""), "{said}");
 
         let mut unimplemented = Vec::new();
         unimplemented.byte(UNIMPLEMENTED).u32_be(7);
-        far.send(&unimplemented).expect("sent");
-        let said = near.recv().expect_err("unimplemented").message;
+        far.send(&unimplemented).expect("it should be sent");
+        let said = near
+            .recv()
+            .expect_err("what is not implemented should be refused")
+            .message;
         assert!(said.contains("packet 7"), "{said}");
     }
 }

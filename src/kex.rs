@@ -42,6 +42,7 @@ pub const IDENTIFICATION: &str = "SSH-2.0-xmip_1.0";
 /// What a completed key exchange leaves behind: the session identifier, which
 /// is the first exchange hash, and the two directions' ciphers already set on
 /// the connection.
+#[derive(Debug)]
 pub struct Exchanged {
     /// The session identifier: the exchange hash of the first key exchange,
     /// what a public-key signature is made over.
@@ -57,10 +58,7 @@ pub struct Exchanged {
 fn kexinit() -> Vec<u8> {
     let cookie: [u8; 16] = codec::random::array();
     let mut writer = Vec::new();
-    writer.byte(KEXINIT);
-    for byte in cookie {
-        writer.byte(byte);
-    }
+    writer.byte(KEXINIT).bytes(&cookie);
     let offer: [&[&str]; 10] = [
         &["curve25519-sha256"],
         &[ED25519],
@@ -132,9 +130,10 @@ fn shared_mpint(shared: &[u8]) -> Vec<u8> {
 /// anyone (RFC 8731 section 3, RFC 7748 section 6.1). Until 2026-12-09 both
 /// ends took the secret whatever it was (open problem 379).
 fn agree(secret: &StaticSecret, peer: &[u8], whose: &str) -> Result<Vec<u8>> {
-    let peer = <[u8; 32]>::try_from(peer)
-        .map_err(|_| NetError::new(format!("a {whose} ephemeral key that is not 32 bytes")))?;
-    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+    let peer = peer
+        .as_array::<32>()
+        .ok_or_else(|| NetError::new(format!("a {whose} ephemeral key that is not 32 bytes")))?;
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(*peer));
     if !shared.was_contributory() {
         return Err(NetError::new(format!(
             "a {whose} ephemeral key of small order, which makes the shared secret all zeros \
@@ -175,23 +174,23 @@ pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
     conn.send(&init)?;
 
     let reply = conn.expect(KEX_ECDH_REPLY, "the server's key-exchange reply")?;
-    let mut reader = Cursor::new(&reply[1..]);
-    let k_s = reader.string()?.to_vec();
-    let q_s = reader.string()?.to_vec();
-    let signature = reader.string()?.to_vec();
+    let mut reader = Cursor::new(reply.get(1..).unwrap_or_default());
+    let k_s = reader.string()?;
+    let q_s = reader.string()?;
+    let signature = reader.string()?;
 
-    let k_mpint = agree(&secret, &q_s, "server").map_err(|refusal| abort(conn, refusal))?;
+    let k_mpint = agree(&secret, q_s, "server").map_err(|refusal| abort(conn, refusal))?;
     let hash = exchange_hash(&HashParts {
         v_c,
         v_s,
         i_c: &i_c,
         i_s: &i_s,
-        k_s: &k_s,
+        k_s,
         q_c: &q_c,
-        q_s: &q_s,
+        q_s,
         k_mpint: &k_mpint,
     });
-    verify_host(&k_s, &signature, &hash)?;
+    verify_host(k_s, signature, &hash)?;
 
     conn.send(&[NEWKEYS])?;
     conn.expect(NEWKEYS, "the server's new keys")?;
@@ -199,7 +198,7 @@ pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
     conn.rekey(sending, receiving);
     Ok(Exchanged {
         session_id: hash,
-        host_key: k_s,
+        host_key: k_s.to_vec(),
     })
 }
 
@@ -216,10 +215,10 @@ pub fn server(conn: &mut Conn, host: &SigningKey, v_c: &str, v_s: &str) -> Resul
     let i_c = conn.expect(KEXINIT, "the client's key-exchange offer")?;
 
     let init = conn.expect(KEX_ECDH_INIT, "the client's ephemeral key")?;
-    let q_c = Cursor::new(&init[1..]).string()?.to_vec();
+    let q_c = Cursor::new(init.get(1..).unwrap_or_default()).string()?;
 
     let (secret, q_s) = ephemeral();
-    let k_mpint = agree(&secret, &q_c, "client").map_err(|refusal| abort(conn, refusal))?;
+    let k_mpint = agree(&secret, q_c, "client").map_err(|refusal| abort(conn, refusal))?;
     let k_s = PublicKey::ed25519(&host.verifying_key()).blob().to_vec();
     let hash = exchange_hash(&HashParts {
         v_c,
@@ -227,7 +226,7 @@ pub fn server(conn: &mut Conn, host: &SigningKey, v_c: &str, v_s: &str) -> Resul
         i_c: &i_c,
         i_s: &i_s,
         k_s: &k_s,
-        q_c: &q_c,
+        q_c,
         q_s: &q_s,
         k_mpint: &k_mpint,
     });
@@ -286,9 +285,11 @@ mod tests {
     fn told(far: &mut Conn, before: &[(u8, &str)]) -> String {
         for &(number, what) in before {
             far.expect(number, what)
-                .expect("the message before the abort");
+                .expect("the message before the abort should arrive");
         }
-        far.recv().expect_err("a disconnect").message
+        far.recv()
+            .expect_err("a disconnect should end the read")
+            .message
     }
 
     #[test]
@@ -297,9 +298,20 @@ mod tests {
         assert_eq!(payload[0], KEXINIT);
         // byte, 16-byte cookie, then the first name-list is the kex algorithm.
         let mut reader = Cursor::new(&payload[17..]);
-        assert_eq!(reader.name_list().expect("kex"), ["curve25519-sha256"]);
-        assert_eq!(reader.name_list().expect("host key"), [ED25519]);
-        assert_eq!(reader.name_list().expect("cipher"), ["aes256-ctr"]);
+        assert_eq!(
+            reader
+                .name_list()
+                .expect("the key exchange list should read"),
+            ["curve25519-sha256"]
+        );
+        assert_eq!(
+            reader.name_list().expect("the host key list should read"),
+            [ED25519]
+        );
+        assert_eq!(
+            reader.name_list().expect("the cipher should be keyed"),
+            ["aes256-ctr"]
+        );
     }
 
     #[test]
@@ -317,8 +329,10 @@ mod tests {
     fn the_shared_secret_encodes_the_same_mpint_on_both_sides() {
         let (client_secret, client_public) = ephemeral();
         let (server_secret, server_public) = ephemeral();
-        let at_client = agree(&client_secret, &server_public, "server").expect("contributory");
-        let at_server = agree(&server_secret, &client_public, "client").expect("contributory");
+        let at_client = agree(&client_secret, &server_public, "server")
+            .expect("the agreement should be contributory");
+        let at_server = agree(&server_secret, &client_public, "client")
+            .expect("the agreement should be contributory");
         assert_eq!(at_client, at_server);
     }
 
@@ -327,7 +341,7 @@ mod tests {
         let host = fresh_ed25519();
         let k_s = PublicKey::ed25519(&host.verifying_key()).blob().to_vec();
         for point in SMALL_ORDER {
-            let q_s = codec::hex::decode(point).expect("a point");
+            let q_s = codec::hex::decode(point).expect("a point should read");
             let (mut near, mut far) = pair();
             let mut reply = Vec::new();
             reply
@@ -335,8 +349,9 @@ mod tests {
                 .string(&k_s)
                 .string(&q_s)
                 .string(b"");
-            far.send(&kexinit()).expect("the server's offer");
-            far.send(&reply).expect("the server's reply");
+            far.send(&kexinit())
+                .expect("the server's offer should be sent");
+            far.send(&reply).expect("the server's reply should be sent");
 
             let Err(refusal) = client(&mut near, IDENTIFICATION, "SSH-2.0-far") else {
                 panic!("the client agreed on {point}");
@@ -359,12 +374,14 @@ mod tests {
     fn a_server_aborts_where_the_client_key_is_of_small_order_and_replies_nothing() {
         let host = fresh_ed25519();
         for point in SMALL_ORDER {
-            let q_c = codec::hex::decode(point).expect("a point");
+            let q_c = codec::hex::decode(point).expect("a point should read");
             let (mut near, mut far) = pair();
             let mut init = Vec::new();
             init.byte(KEX_ECDH_INIT).string(&q_c);
-            far.send(&kexinit()).expect("the client's offer");
-            far.send(&init).expect("the client's ephemeral key");
+            far.send(&kexinit())
+                .expect("the client's offer should be sent");
+            far.send(&init)
+                .expect("the client's ephemeral key should be sent");
 
             let Err(refusal) = server(&mut near, &host, "SSH-2.0-far", IDENTIFICATION) else {
                 panic!("the server agreed on {point}");

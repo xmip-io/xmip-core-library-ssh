@@ -45,25 +45,36 @@ impl<'a> SshRead<'a> for Cursor<'a> {
         Ok(self.byte()? != 0)
     }
 
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the value does not fit, which the refusal says"
+    )]
     fn string(&mut self) -> Result<&'a [u8]> {
-        let length = usize::try_from(self.u32_be()?).unwrap_or(usize::MAX);
+        let length = usize::try_from(self.u32_be()?)
+            .map_err(|_| CodecError::new("an SSH string longer than memory"))?;
         self.take(length)
     }
 
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "where the bytes stop being UTF-8 says nothing the refusal needs"
+    )]
     fn text(&mut self) -> Result<&'a str> {
-        core::str::from_utf8(self.string()?)
+        str::from_utf8(self.string()?)
             .map_err(|_| CodecError::new("an SSH string that should be text is not UTF-8"))
     }
 
     fn mpint(&mut self) -> Result<&'a [u8]> {
-        let value = self.string()?;
+        let mut value = self.string()?;
         if value.first().is_some_and(|first| first & 0x80 != 0) {
             return Err(CodecError::new(
                 "an SSH mpint holds a negative integer where a positive one belongs",
             ));
         }
-        let zeros = value.iter().take_while(|byte| **byte == 0).count();
-        Ok(&value[zeros..])
+        while let [0, rest @ ..] = value {
+            value = rest;
+        }
+        Ok(value)
     }
 
     fn name_list(&mut self) -> Result<Vec<&'a str>> {
@@ -100,14 +111,20 @@ mod tests {
             .name_list(&["curve25519-sha256", "ecdh-sha2-nistp256"]);
         let mut reader = Cursor::new(&bytes);
 
-        assert_eq!(reader.byte().expect("byte"), 20);
-        assert!(reader.boolean().expect("boolean"));
-        assert_eq!(reader.u32_be().expect("uint32"), 0x0102_0304);
-        assert_eq!(reader.text().expect("text"), "ssh-connection");
-        assert_eq!(reader.u64_be().expect("uint64"), 0x1122_3344_5566_7788);
-        assert_eq!(reader.mpint().expect("mpint"), [0x80, 0x01]);
+        assert_eq!(reader.byte().expect("a byte should read"), 20);
+        assert!(reader.boolean().expect("a boolean should read"));
+        assert_eq!(reader.u32_be().expect("a uint32 should read"), 0x0102_0304);
         assert_eq!(
-            reader.name_list().expect("name-list"),
+            reader.text().expect("the text should read"),
+            "ssh-connection"
+        );
+        assert_eq!(
+            reader.u64_be().expect("a uint64 should read"),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(reader.mpint().expect("an mpint should read"), [0x80, 0x01]);
+        assert_eq!(
+            reader.name_list().expect("a name-list should read"),
             ["curve25519-sha256", "ecdh-sha2-nistp256"]
         );
         assert!(reader.is_empty());
@@ -117,7 +134,9 @@ mod tests {
     fn a_string_that_promises_more_than_there_is_is_refused() {
         let bytes = [0x00, 0x00, 0x00, 0x08, 0x01, 0x02];
 
-        let error = Cursor::new(&bytes).string().expect_err("short");
+        let error = Cursor::new(&bytes)
+            .string()
+            .expect_err("what is short should be refused");
 
         assert!(error.message.contains("runs past the end"), "{error}");
         assert!(Cursor::new(&[0x00, 0x00]).string().is_err());
@@ -130,8 +149,12 @@ mod tests {
         let mut binary = Vec::new();
         binary.string(&[0xff, 0xfe]);
 
-        let sign = Cursor::new(&negative).mpint().expect_err("negative");
-        let text = Cursor::new(&binary).text().expect_err("not text");
+        let sign = Cursor::new(&negative)
+            .mpint()
+            .expect_err("a negative value should be refused");
+        let text = Cursor::new(&binary)
+            .text()
+            .expect_err("what is not text should be refused");
 
         assert!(sign.message.contains("negative"), "{sign}");
         assert!(text.message.contains("UTF-8"), "{text}");
@@ -145,10 +168,14 @@ mod tests {
         hole.string(b"aes256-ctr,,aes128-ctr");
 
         assert_eq!(
-            Cursor::new(&empty).name_list().expect("empty"),
+            Cursor::new(&empty)
+                .name_list()
+                .expect("an empty list should read"),
             [] as [&str; 0]
         );
-        let error = Cursor::new(&hole).name_list().expect_err("a hole");
+        let error = Cursor::new(&hole)
+            .name_list()
+            .expect_err("a hole should be refused");
         assert!(error.message.contains("empty name"), "{error}");
     }
 }

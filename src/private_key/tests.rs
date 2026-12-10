@@ -8,7 +8,7 @@ fn every_type() -> [PrivateKey; 3] {
 #[test]
 fn a_key_of_each_type_ssh_keygen_writes_is_read_and_signs_what_its_public_half_verifies() {
     for key in every_type() {
-        let read = PrivateKey::read(&key.written()).expect("read");
+        let read = PrivateKey::read(&key.written()).expect("the read should succeed");
         let signature = read.sign(b"signed data");
 
         assert_eq!(read.public().blob(), key.public().blob(), "{key:?}");
@@ -37,15 +37,23 @@ fn the_offer_is_the_signature_algorithm_then_the_key_blob() {
     let offer = key.offer();
     let mut reader = Cursor::new(&offer);
 
-    assert_eq!(reader.text().expect("an algorithm"), RSA_SHA256);
-    assert_eq!(reader.string().expect("a blob"), key.public().blob());
+    assert_eq!(reader.text().expect("an algorithm should read"), RSA_SHA256);
+    assert_eq!(
+        reader.string().expect("a blob should read"),
+        key.public().blob()
+    );
     assert!(reader.is_empty());
 }
 
 #[test]
 fn a_key_it_cannot_read_is_refused_in_words_that_never_say_it() {
     let key = PrivateKey::drawn(ED25519);
-    let refusal = |pem: &str| PrivateKey::read(pem).expect_err("refused").to_string();
+    // A refusal's words are its message, which it is shown by.
+    let refusal = |pem: &str| {
+        PrivateKey::read(pem)
+            .expect_err("it should be refused")
+            .message
+    };
 
     let encrypted = refusal(&key.written_as("aes256-ctr", (7, 7)));
     assert!(encrypted.contains("passphrase"), "{encrypted}");
@@ -72,7 +80,7 @@ fn a_key_whose_public_half_beside_it_is_another_keys_is_refused() {
             signing: key.signing,
         };
 
-        let refused = PrivateKey::read(&mismatched.written()).expect_err("refused");
+        let refused = PrivateKey::read(&mismatched.written()).expect_err("it should be refused");
 
         assert!(refused.to_string().contains("not its own"), "{refused}");
     }

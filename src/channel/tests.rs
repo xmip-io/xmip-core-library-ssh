@@ -11,14 +11,15 @@ const FAR: u32 = 7;
 /// `length` bytes that differ from their neighbors.
 fn patterned(length: usize) -> Vec<u8> {
     (0..length)
-        .map(|at| u8::try_from(at % 251).expect("a byte"))
+        .map(|at| u8::try_from(at % 251).expect("a byte should read"))
         .collect()
 }
 
 /// Speak for the far end of a channel `near` opens: confirm it, granting
 /// `window` and saying `most` for one message, and grant the subsystem.
 fn confirmed(far: &mut Conn, window: u32, most: u32) {
-    far.expect(CHANNEL_OPEN, "the open").expect("opened");
+    far.expect(CHANNEL_OPEN, "the open")
+        .expect("it should open");
     let mut confirmation = Vec::new();
     confirmation
         .byte(CHANNEL_OPEN_CONFIRMATION)
@@ -26,11 +27,12 @@ fn confirmed(far: &mut Conn, window: u32, most: u32) {
         .u32_be(FAR)
         .u32_be(window)
         .u32_be(most);
-    far.send(&confirmation).expect("confirmed");
-    far.expect(CHANNEL_REQUEST, "the subsystem").expect("asked");
+    far.send(&confirmation).expect("it should be confirmed");
+    far.expect(CHANNEL_REQUEST, "the subsystem")
+        .expect("it should be asked");
     let mut granted = Vec::new();
     granted.byte(CHANNEL_SUCCESS).u32_be(0);
-    far.send(&granted).expect("granted");
+    far.send(&granted).expect("the window should be granted");
 }
 
 /// A channel `near` opens, the far end confirming it as [`confirmed`]
@@ -41,8 +43,8 @@ fn opened(near: &mut Conn, far: Conn, window: u32, most: u32) -> (Channel<'_>, C
         confirmed(&mut far, window, most);
         far
     });
-    let channel = Channel::open(near, "sftp").expect("opened");
-    (channel, confirming.join().expect("confirmed"))
+    let channel = Channel::open(near, "sftp").expect("it should open");
+    (channel, confirming.join().expect("it should be confirmed"))
 }
 
 /// `data` on the near end's channel, as the far end sends it.
@@ -61,17 +63,29 @@ fn a_stream_longer_than_the_window_crosses_both_ways() {
     let (mut near, mut far) = pair();
     let sent = long.clone();
     let far_end = std::thread::spawn(move || {
-        let mut channel = Channel::accept(&mut far, "sftp").expect("accepted");
-        let read = channel.read_exact(sent.len()).expect("read whole");
-        channel.write(&read).expect("written back");
-        channel.close().expect("closed");
+        let mut channel =
+            Channel::accept(&mut far, "sftp").expect("a connection should be accepted");
+        let read = channel
+            .read_exact(sent.len())
+            .expect("it should read whole");
+        channel.write(&read).expect("it should be written back");
+        channel
+            .close()
+            .expect("a closed connection should read as none");
         read == sent
     });
-    let mut channel = Channel::open(&mut near, "sftp").expect("opened");
-    channel.write(&long).expect("written");
-    let back = channel.read_exact(long.len()).expect("read back whole");
-    channel.close().expect("closed");
-    assert!(far_end.join().expect("the far end"), "the far end read it");
+    let mut channel = Channel::open(&mut near, "sftp").expect("it should open");
+    channel.write(&long).expect("it should be written");
+    let back = channel
+        .read_exact(long.len())
+        .expect("it should read back whole");
+    channel
+        .close()
+        .expect("a closed connection should read as none");
+    assert!(
+        far_end.join().expect("the far end should not panic"),
+        "the far end read it"
+    );
     assert!(back == long, "read back as written");
 }
 
@@ -83,27 +97,29 @@ fn a_writer_sends_no_more_than_the_peer_granted_and_waits_for_more() {
         confirmed(&mut far, GRANTED, 40);
         let (mut granted, mut received) = (GRANTED as usize, 0);
         while received < 1_000 {
-            let message = far.expect(CHANNEL_DATA, "data").expect("data");
+            let message = far
+                .expect(CHANNEL_DATA, "data")
+                .expect("the data should arrive");
             let mut reader = Cursor::new(&message[1..]);
-            assert_eq!(reader.u32_be().expect("recipient"), FAR);
-            let length = reader.string().expect("its data").len();
+            assert_eq!(reader.u32_be().expect("the recipient should read"), FAR);
+            let length = reader.string().expect("its data should arrive").len();
             assert!(length <= 40, "{length} bytes in one message");
             received += length;
             assert!(received <= granted, "{received} sent of {granted} granted");
             if received == granted {
                 let mut adjust = Vec::new();
                 adjust.byte(CHANNEL_WINDOW_ADJUST).u32_be(0).u32_be(GRANTED);
-                far.send(&adjust).expect("granted more");
+                far.send(&adjust).expect("more should be granted");
                 granted += GRANTED as usize;
             }
         }
         received
     });
-    let mut channel = Channel::open(&mut near, "sftp").expect("opened");
+    let mut channel = Channel::open(&mut near, "sftp").expect("it should open");
     channel
         .write(&patterned(1_000))
-        .expect("written, a window at a time");
-    assert_eq!(far_end.join().expect("the far end"), 1_000);
+        .expect("it should be written, a window at a time");
+    assert_eq!(far_end.join().expect("the far end should not panic"), 1_000);
 }
 
 #[test]
@@ -113,19 +129,19 @@ fn a_peer_sending_past_what_it_was_granted_is_refused() {
     let sending = std::thread::spawn(move || {
         let chunk = patterned(MAX_CHANNEL_PACKET as usize);
         for _ in 0..WINDOW / MAX_CHANNEL_PACKET {
-            far.send(&data(&chunk)).expect("sent");
+            far.send(&data(&chunk)).expect("it should be sent");
         }
         // Granted one byte more as the reader waits for it, it sends two.
-        far.send(&data(b"ab")).expect("sent");
+        far.send(&data(b"ab")).expect("it should be sent");
         far
     });
     let said = channel
         .read_exact(WINDOW as usize + 1)
-        .expect_err("past the window")
+        .expect_err("a write past the window should fail")
         .message;
     assert!(said.contains("sent 2 bytes"), "{said}");
     assert!(said.contains("granted 1 more"), "{said}");
-    drop(sending.join().expect("the far end"));
+    drop(sending.join().expect("the far end should not panic"));
 }
 
 #[test]
@@ -151,16 +167,23 @@ fn a_request_and_another_streams_data_are_dealt_with_as_they_come() {
         .u32_be(1)
         .string(b"a diagnostic");
     for message in [keepalive, exit, diagnostic, data(b"data")] {
-        far.send(&message).expect("sent");
+        far.send(&message).expect("it should be sent");
     }
 
-    assert_eq!(channel.read_exact(4).expect("the data"), b"data");
+    assert_eq!(
+        channel.read_exact(4).expect("the data should arrive"),
+        b"data"
+    );
     let mut failure = Vec::new();
     failure.byte(CHANNEL_FAILURE).u32_be(FAR);
-    assert_eq!(far.recv().expect("answered"), failure, "turned down");
-    channel.write(b"x").expect("written");
     assert_eq!(
-        far.recv().expect("the next"),
+        far.recv().expect("it should be answered"),
+        failure,
+        "turned down"
+    );
+    channel.write(b"x").expect("it should be written");
+    assert_eq!(
+        far.recv().expect("the next should read"),
         {
             let mut next = Vec::new();
             next.byte(CHANNEL_DATA).u32_be(FAR).string(b"x");
@@ -195,10 +218,12 @@ fn a_far_end_turns_down_what_is_asked_before_the_subsystem_and_grants_it() {
         .boolean(true)
         .string(b"sftp");
     for message in [open, environment, subsystem] {
-        near.send(&message).expect("sent");
+        near.send(&message).expect("it should be sent");
     }
-    Channel::accept(&mut far, "sftp").expect("accepted");
-    let answers: Vec<u8> = (0..3).map(|_| near.recv().expect("answered")[0]).collect();
+    Channel::accept(&mut far, "sftp").expect("a connection should be accepted");
+    let answers: Vec<u8> = (0..3)
+        .map(|_| near.recv().expect("it should be answered")[0])
+        .collect();
     assert_eq!(
         answers,
         [CHANNEL_OPEN_CONFIRMATION, CHANNEL_FAILURE, CHANNEL_SUCCESS]
@@ -209,7 +234,8 @@ fn a_far_end_turns_down_what_is_asked_before_the_subsystem_and_grants_it() {
 fn a_subsystem_turned_down_is_said_so() {
     let (mut near, mut far) = pair();
     let far_end = std::thread::spawn(move || {
-        far.expect(CHANNEL_OPEN, "the open").expect("opened");
+        far.expect(CHANNEL_OPEN, "the open")
+            .expect("it should open");
         let mut confirmation = Vec::new();
         confirmation
             .byte(CHANNEL_OPEN_CONFIRMATION)
@@ -217,11 +243,12 @@ fn a_subsystem_turned_down_is_said_so() {
             .u32_be(FAR)
             .u32_be(WINDOW)
             .u32_be(MAX_CHANNEL_PACKET);
-        far.send(&confirmation).expect("confirmed");
-        far.expect(CHANNEL_REQUEST, "the subsystem").expect("asked");
+        far.send(&confirmation).expect("it should be confirmed");
+        far.expect(CHANNEL_REQUEST, "the subsystem")
+            .expect("it should be asked");
         let mut refused = Vec::new();
         refused.byte(CHANNEL_FAILURE).u32_be(0);
-        far.send(&refused).expect("turned down");
+        far.send(&refused).expect("it should be turned down");
     });
     let Err(refused) = Channel::open(&mut near, "sftp") else {
         panic!("a subsystem the peer turned down");
@@ -230,5 +257,5 @@ fn a_subsystem_turned_down_is_said_so() {
         refused.message.contains("turned down the subsystem"),
         "{refused}"
     );
-    far_end.join().expect("the far end");
+    far_end.join().expect("the far end should not panic");
 }

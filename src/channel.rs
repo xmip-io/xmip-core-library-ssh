@@ -64,6 +64,22 @@ pub struct Channel<'conn> {
     window: Window,
     eof: bool,
     closed: bool,
+    /// Each data message on its way, kept between them.
+    out: Vec<u8>,
+}
+
+/// Not the bytes buffered either way.
+impl core::fmt::Debug for Channel<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Channel")
+            .field("conn", &self.conn)
+            .field("remote_id", &self.remote_id)
+            .field("buffered", &self.incoming.len())
+            .field("window", &self.window)
+            .field("eof", &self.eof)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What one message on the channel was, to the reader that took it.
@@ -84,6 +100,7 @@ impl<'conn> Channel<'conn> {
             window,
             eof: false,
             closed: false,
+            out: Vec::new(),
         }
     }
 
@@ -101,7 +118,7 @@ impl<'conn> Channel<'conn> {
         conn.send(&open)?;
 
         let confirmation = conn.expect(CHANNEL_OPEN_CONFIRMATION, "the channel confirmation")?;
-        let mut reader = Cursor::new(&confirmation[1..]);
+        let mut reader = Cursor::new(confirmation.get(1..).unwrap_or_default());
         let _local = reader.u32_be()?;
         let remote_id = reader.u32_be()?;
         let window = Window::new(reader.u32_be()?, reader.u32_be()?);
@@ -126,7 +143,7 @@ impl<'conn> Channel<'conn> {
     /// Where the open was not a session or the request not `subsystem`.
     pub fn accept(conn: &'conn mut Conn, subsystem: &str) -> Result<Self> {
         let open = conn.expect(CHANNEL_OPEN, "a channel open")?;
-        let mut reader = Cursor::new(&open[1..]);
+        let mut reader = Cursor::new(open.get(1..).unwrap_or_default());
         if reader.string()? != b"session" {
             return Err(NetError::new("a channel open that was not for a session"));
         }
@@ -151,7 +168,7 @@ impl<'conn> Channel<'conn> {
     fn subsystem_asked(&mut self, subsystem: &str) -> Result<()> {
         for _ in 0..MOST_REQUESTS {
             let request = self.conn.expect(CHANNEL_REQUEST, "a channel request")?;
-            let mut reader = Cursor::new(&request[1..]);
+            let mut reader = Cursor::new(request.get(1..).unwrap_or_default());
             let _recipient = reader.u32_be()?;
             let kind = reader.string()?;
             let want_reply = reader.boolean()?;
@@ -221,9 +238,12 @@ impl<'conn> Channel<'conn> {
                 continue;
             }
             let (chunk, after) = rest.split_at(take);
-            let mut data = Vec::new();
-            data.byte(CHANNEL_DATA).u32_be(self.remote_id).string(chunk);
-            self.conn.send(&data)?;
+            self.out.clear();
+            self.out
+                .byte(CHANNEL_DATA)
+                .u32_be(self.remote_id)
+                .string(chunk);
+            self.conn.send(&self.out)?;
             self.window.sent(take);
             rest = after;
         }
@@ -326,10 +346,17 @@ impl<'conn> Channel<'conn> {
             }
             self.pump(4)?;
         }
-        let header: Vec<u8> = self.incoming.iter().take(4).copied().collect();
-        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let full = self.read_exact(4usize.saturating_add(length))?;
-        Ok(Some(full[4..].to_vec()))
+        let mut header = [0u8; 4];
+        for (slot, byte) in header.iter_mut().zip(&self.incoming) {
+            *slot = *byte;
+        }
+        let whole = usize::try_from(u32::from_be_bytes(header))
+            .ok()
+            .and_then(|length| length.checked_add(4))
+            .ok_or_else(|| NetError::new(format!("a frame longer than {ONE_READ}")))?;
+        let mut full = self.read_exact(whole)?;
+        full.drain(..4);
+        Ok(Some(full))
     }
 
     /// Say goodbye, from either end: end of data, then close, and take the

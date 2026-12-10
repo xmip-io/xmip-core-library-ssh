@@ -53,6 +53,10 @@ impl PrivateKey {
     /// unencrypted key of the three types in that form, its two check words
     /// differ — a key opened under the wrong passphrase — or the public key
     /// beside it is not its own.
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the words never repeat the key, so the reader's error on the armor is left out"
+    )]
     pub fn read(pem: &str) -> Result<Self, NetError> {
         let mut bytes = codec::pem::decode(LABEL, pem)
             .map_err(|_| refused("its armor is not base64"))?
@@ -217,19 +221,22 @@ fn unarmored(bytes: &[u8]) -> Result<PrivateKey, NetError> {
 fn ed25519(private: &mut Cursor<'_>) -> Result<PrivateKey, NetError> {
     let public = private.string().map_err(malformed)?;
     let pair = private.string().map_err(malformed)?;
-    let seed: [u8; 32] = pair
-        .get(..32)
-        .and_then(|seed| seed.try_into().ok())
+    let (seed, again) = pair
+        .split_first_chunk::<32>()
         .ok_or_else(|| refused("its Ed25519 key is short"))?;
-    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let signing = ed25519_dalek::SigningKey::from_bytes(seed);
     let derived = signing.verifying_key();
-    if derived.as_bytes().as_slice() != public || pair.get(32..) != Some(public) {
+    if derived.as_bytes().as_slice() != public || again != public {
         return Err(refused("its Ed25519 halves disagree"));
     }
     Ok(PrivateKey::ed25519(signing))
 }
 
 /// An ECDSA key's private section: the curve, its point, then its scalar.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "p256's Error is opaque and says nothing more than the refusal does"
+)]
 fn p256(private: &mut Cursor<'_>) -> Result<PrivateKey, NetError> {
     let curve = private.text().map_err(malformed)?;
     if curve != "nistp256" {
@@ -252,6 +259,10 @@ fn p256(private: &mut Cursor<'_>) -> Result<PrivateKey, NetError> {
 /// An RSA key's private section: `n`, `e`, `d`, the CRT coefficient, then
 /// the primes `p` and `q`, each an integer; the coefficient is derived
 /// again rather than taken.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "the words never say more of the key than that its integers are not one key"
+)]
 fn rsa(private: &mut Cursor<'_>) -> Result<PrivateKey, NetError> {
     let mut integers = [&[][..]; 6];
     for integer in &mut integers {
@@ -264,7 +275,13 @@ fn rsa(private: &mut Cursor<'_>) -> Result<PrivateKey, NetError> {
     }
     // Each integer as wide as the modulus, the exponent as its own bytes:
     // how rsa reads a PKCS #1 key.
-    let width = |integer: &[u8]| u32::try_from(integer.len() * 8).map_err(|_| unusable());
+    let width = |integer: &[u8]| {
+        integer
+            .len()
+            .checked_mul(8)
+            .and_then(|bits| u32::try_from(bits).ok())
+            .ok_or_else(unusable)
+    };
     let (bits, exponent_bits) = (width(modulus)?, width(exponent)?);
     let uint = |integer: &[u8], bits: u32| {
         rsa::BoxedUint::from_be_slice(integer, bits).map_err(|_| unusable())

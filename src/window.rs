@@ -18,10 +18,10 @@ use net::NetError;
 use crate::Result;
 
 /// The window this end grants: `OpenSSH`'s own for a session, 2 MiB.
-pub const WINDOW: u32 = 2 * 1024 * 1024;
+pub(crate) const WINDOW: u32 = 2 * 1024 * 1024;
 
 /// The most one data message carries, either way: `OpenSSH`'s own.
-pub const MAX_CHANNEL_PACKET: u32 = 32_768;
+pub(crate) const MAX_CHANNEL_PACKET: u32 = 32_768;
 
 /// One channel's two windows.
 #[derive(Debug)]
@@ -52,16 +52,15 @@ impl Window {
     /// # Errors
     /// Where it sent past what it was granted.
     pub(crate) fn received(&mut self, length: usize) -> Result<()> {
-        let within = u32::try_from(length)
+        self.granted = u32::try_from(length)
             .ok()
-            .filter(|length| *length <= self.granted)
+            .and_then(|length| self.granted.checked_sub(length))
             .ok_or_else(|| {
                 NetError::new(format!(
                     "a peer that sent {length} bytes on a channel granted {} more",
                     self.granted
                 ))
             })?;
-        self.granted -= within;
         Ok(())
     }
 
@@ -95,10 +94,13 @@ impl Window {
         wanted.min(self.most).min(self.allowed as usize)
     }
 
-    /// `length` bytes sent, taken down from what this end may send.
+    /// `length` bytes sent, taken down from what this end may send: none
+    /// left where it is more.
     pub(crate) fn sent(&mut self, length: usize) {
-        let length = u32::try_from(length).unwrap_or(u32::MAX);
-        self.allowed = self.allowed.saturating_sub(length);
+        self.allowed = u32::try_from(length)
+            .ok()
+            .and_then(|length| self.allowed.checked_sub(length))
+            .unwrap_or(0);
     }
 }
 
@@ -111,18 +113,25 @@ mod tests {
     #[test]
     fn data_past_what_was_granted_is_refused() {
         let mut window = Window::new(0, MAX_CHANNEL_PACKET);
-        window.received(WINDOW as usize - 1).expect("within");
-        window.received(1).expect("the last byte granted");
-        let said = window.received(1).expect_err("past it").message;
+        window
+            .received(WINDOW as usize - 1)
+            .expect("it should be within");
+        window
+            .received(1)
+            .expect("the last byte granted should be sent");
+        let said = window
+            .received(1)
+            .expect_err("a read past it should fail")
+            .message;
         assert!(said.contains("granted 0 more"), "{said}");
     }
 
     #[test]
     fn the_window_is_granted_again_once_half_is_taken_and_never_past_it() {
         let mut window = Window::new(0, MAX_CHANNEL_PACKET);
-        window.received(HALF - 1).expect("within");
+        window.received(HALF - 1).expect("it should be within");
         assert_eq!(window.grant(0, 1), None, "over half left");
-        window.received(1).expect("within");
+        window.received(1).expect("it should be within");
         assert_eq!(
             window.grant(0, 1),
             Some(WINDOW / 2),
@@ -130,12 +139,14 @@ mod tests {
         );
         // What is held unread counts: the peer is granted no more than the
         // reader will hold.
-        window.received(WINDOW as usize - 10).expect("within");
+        window
+            .received(WINDOW as usize - 10)
+            .expect("it should be within");
         assert_eq!(window.grant(HALF, 1), None, "half held, over half in all");
         assert_eq!(window.grant(100, 1), Some(WINDOW - 110));
         window
             .received(WINDOW as usize - 100)
-            .expect("all it was granted");
+            .expect("all it was granted should be sent");
         assert!(window.received(1).is_err(), "and no more");
     }
 
@@ -143,11 +154,11 @@ mod tests {
     fn a_reader_waiting_for_more_than_the_window_is_granted_what_it_waits_for() {
         let mut window = Window::new(0, MAX_CHANNEL_PACKET);
         let need = WINDOW as usize * 3;
-        let more = window.grant(0, need).expect("granted");
+        let more = window.grant(0, need).expect("the window should be granted");
         assert_eq!(more as usize, need - WINDOW as usize);
         window
             .received(need)
-            .expect("what it waited for, all of it");
+            .expect("what it waited for should arrive, all of it");
         assert!(window.received(1).is_err());
     }
 

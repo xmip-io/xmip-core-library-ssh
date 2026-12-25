@@ -20,7 +20,7 @@ use crate::packet::Conn;
 use crate::{Result, SshRead, SshWrite};
 
 /// The message that opens the key exchange.
-const KEXINIT: u8 = 20;
+pub(crate) const KEXINIT: u8 = 20;
 /// The message that switches to the exchanged keys.
 const NEWKEYS: u8 = 21;
 /// The client's ephemeral public key.
@@ -167,7 +167,53 @@ pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
     let i_c = kexinit();
     conn.send(&i_c)?;
     let i_s = conn.expect(KEXINIT, "the server's key-exchange offer")?;
+    let first = client_keys(conn, v_c, v_s, &i_c, &i_s, None)?;
+    conn.client_exchange = Some(Box::new(ClientExchange {
+        client: v_c.to_owned(),
+        server: v_s.to_owned(),
+        session: first.session_id.clone(),
+        host: first.host_key.clone(),
+    }));
+    Ok(first)
+}
 
+pub(crate) struct ClientExchange {
+    client: String,
+    server: String,
+    session: Vec<u8>,
+    host: Vec<u8>,
+}
+
+impl ClientExchange {
+    pub(crate) fn refresh(&self, conn: &mut Conn, offer: &[u8]) -> Result<()> {
+        let ours = kexinit();
+        let mut peer = Cursor::new(offer.get(17..).unwrap_or_default());
+        let mut local = Cursor::new(ours.get(17..).unwrap_or_default());
+        for _ in 0..8 {
+            let names = peer.name_list()?;
+            if !local.name_list()?.iter().any(|name| names.contains(name)) {
+                return Err(NetError::new("no common SSH rekey algorithm"));
+            }
+        }
+        peer.name_list()?;
+        peer.name_list()?;
+        if peer.boolean()? {
+            return Err(NetError::new("unsupported guessed SSH rekey packet"));
+        }
+        peer.u32_be()?;
+        conn.send(&ours)?;
+        client_keys(conn, &self.client, &self.server, &ours, offer, Some(self)).map(drop)
+    }
+}
+
+fn client_keys(
+    conn: &mut Conn,
+    v_c: &str,
+    v_s: &str,
+    i_c: &[u8],
+    i_s: &[u8],
+    prior: Option<&ClientExchange>,
+) -> Result<Exchanged> {
     let (secret, q_c) = ephemeral();
     let mut init = Vec::new();
     init.byte(KEX_ECDH_INIT).string(&q_c);
@@ -183,21 +229,25 @@ pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
     let hash = exchange_hash(&HashParts {
         v_c,
         v_s,
-        i_c: &i_c,
-        i_s: &i_s,
+        i_c,
+        i_s,
         k_s,
         q_c: &q_c,
         q_s,
         k_mpint: &k_mpint,
     });
     verify_host(k_s, signature, &hash)?;
+    if prior.is_some_and(|session| session.host != k_s) {
+        return Err(NetError::new("SSH host key changed during rekey"));
+    }
+    let session_id = prior.map_or(hash.as_slice(), |s| s.session.as_slice());
 
     conn.send(&[NEWKEYS])?;
     conn.expect(NEWKEYS, "the server's new keys")?;
-    let (sending, receiving) = crate::cipher::directions(&k_mpint, &hash, &hash, true)?;
+    let (sending, receiving) = crate::cipher::directions(&k_mpint, &hash, session_id, true)?;
     conn.rekey(sending, receiving);
     Ok(Exchanged {
-        session_id: hash,
+        session_id: session_id.to_vec(),
         host_key: k_s.to_vec(),
     })
 }
@@ -210,6 +260,16 @@ pub fn client(conn: &mut Conn, v_c: &str, v_s: &str) -> Result<Exchanged> {
 /// secret to agree on, which aborts the exchange, or the keys could not be
 /// derived.
 pub fn server(conn: &mut Conn, host: &SigningKey, v_c: &str, v_s: &str) -> Result<Exchanged> {
+    server_keys(conn, host, v_c, v_s, None)
+}
+
+fn server_keys(
+    conn: &mut Conn,
+    host: &SigningKey,
+    v_c: &str,
+    v_s: &str,
+    prior: Option<&[u8]>,
+) -> Result<Exchanged> {
     let i_s = kexinit();
     conn.send(&i_s)?;
     let i_c = conn.expect(KEXINIT, "the client's key-exchange offer")?;
@@ -242,10 +302,11 @@ pub fn server(conn: &mut Conn, host: &SigningKey, v_c: &str, v_s: &str) -> Resul
 
     conn.send(&[NEWKEYS])?;
     conn.expect(NEWKEYS, "the client's new keys")?;
-    let (sending, receiving) = crate::cipher::directions(&k_mpint, &hash, &hash, false)?;
+    let (sending, receiving) =
+        crate::cipher::directions(&k_mpint, &hash, prior.unwrap_or(&hash), false)?;
     conn.rekey(sending, receiving);
     Ok(Exchanged {
-        session_id: hash,
+        session_id: prior.unwrap_or(&hash).to_vec(),
         host_key: k_s,
     })
 }
@@ -290,6 +351,35 @@ mod tests {
         far.recv()
             .expect_err("a disconnect should end the read")
             .message
+    }
+
+    #[test]
+    fn peer_rekeys_twice_without_interrupting_a_channel() {
+        let (mut client_side, mut server_side) = pair();
+        let peer = std::thread::spawn(move || {
+            let host = fresh_ed25519();
+            let first = server(&mut server_side, &host, "client", "server").expect("initial");
+            for n in 1..=2 {
+                let renewed = server_keys(
+                    &mut server_side,
+                    &host,
+                    "client",
+                    "server",
+                    Some(&first.session_id),
+                )
+                .expect("renewed");
+                assert_eq!(renewed.session_id, first.session_id);
+                server_side.send(&[94, n]).expect("send");
+                assert_eq!(server_side.recv().expect("answer"), [94, n]);
+            }
+        });
+        client(&mut client_side, "client", "server").expect("session");
+        for n in 1..=2 {
+            let payload = client_side.recv().expect("after rekey");
+            assert_eq!(payload, [94, n]);
+            client_side.send(&payload).expect("reply");
+        }
+        peer.join().expect("server");
     }
 
     #[test]

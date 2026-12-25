@@ -58,6 +58,7 @@ pub struct Conn {
     rx: Box<dyn Cipher>,
     tx_seq: u32,
     rx_seq: u32,
+    pub(crate) client_exchange: Option<Box<crate::kex::ClientExchange>>,
 }
 
 /// Not the ciphers, which hold the session's keys.
@@ -87,6 +88,7 @@ impl Conn {
             rx: crate::cipher::plain(),
             tx_seq: 0,
             rx_seq: 0,
+            client_exchange: None,
         })
     }
 
@@ -143,6 +145,15 @@ impl Conn {
             self.rx_seq = self.rx_seq.wrapping_add(1);
             match payload.split_first() {
                 Some((&(IGNORE | DEBUG | USERAUTH_BANNER), _)) => {}
+                Some((&crate::kex::KEXINIT, _)) if self.client_exchange.is_some() => {
+                    // Taking the context prevents recursive key exchanges.
+                    let context = self
+                        .client_exchange
+                        .take()
+                        .ok_or_else(|| NetError::new("missing SSH session"))?;
+                    context.refresh(self, &payload)?;
+                    self.client_exchange = Some(context);
+                }
                 Some((&GLOBAL_REQUEST, request)) => self.turn_down(request)?,
                 Some((&DISCONNECT, body)) => return Err(disconnected(body)),
                 Some((&UNIMPLEMENTED, body)) => return Err(unimplemented(body)),
